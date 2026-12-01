@@ -21,6 +21,7 @@
 #include <ccache/context.hpp>
 #include <ccache/core/exceptions.hpp>
 #include <ccache/util/defer.hpp>
+#include <ccache/util/error.hpp>
 #include <ccache/util/expected.hpp>
 #include <ccache/util/file.hpp>
 #include <ccache/util/filesystem.hpp>
@@ -28,11 +29,176 @@
 #include <ccache/util/path.hpp>
 #include <ccache/util/tokenizer.hpp>
 
+#include <charconv>
+#include <cstdint>
+
 using IncludeDelimiter = util::Tokenizer::IncludeDelimiter;
 
 namespace fs = util::filesystem;
 
 namespace {
+
+#ifdef _WIN32
+// SGR and EL handling below is based on GCC's MinGW console translator.
+struct ConsoleAttributes
+{
+  std::uint16_t add = 0;
+  std::uint16_t remove = 0;
+};
+
+ConsoleAttributes
+parse_sgr_for_console(std::string_view parameters)
+{
+  ConsoleAttributes attributes;
+
+  size_t pos = 0;
+  do {
+    size_t end = parameters.find(';', pos);
+    auto parameter =
+      parameters.substr(pos, end == std::string_view::npos ? end : end - pos);
+    int value = 0;
+    if (!parameter.empty()) {
+      auto result = std::from_chars(
+        parameter.data(), parameter.data() + parameter.size(), value);
+      if (result.ec != std::errc()
+          || result.ptr != parameter.data() + parameter.size()) {
+        break;
+      }
+    }
+
+    switch (value) {
+    case 0:
+      attributes.add |= FOREGROUND_RED | FOREGROUND_GREEN | FOREGROUND_BLUE;
+      attributes.remove = static_cast<std::uint16_t>(-1);
+      break;
+    case 1:
+      attributes.add |= FOREGROUND_INTENSITY;
+      break;
+    case 4:
+      attributes.add |= COMMON_LVB_UNDERSCORE;
+      break;
+    case 5:
+      attributes.add |= BACKGROUND_INTENSITY;
+      break;
+    case 7:
+      attributes.add |= COMMON_LVB_REVERSE_VIDEO;
+      break;
+    case 22:
+      attributes.add &= ~FOREGROUND_INTENSITY;
+      attributes.remove |= FOREGROUND_INTENSITY;
+      break;
+    case 24:
+      attributes.add &= ~COMMON_LVB_UNDERSCORE;
+      attributes.remove |= COMMON_LVB_UNDERSCORE;
+      break;
+    case 25:
+      attributes.add &= ~BACKGROUND_INTENSITY;
+      attributes.remove |= BACKGROUND_INTENSITY;
+      break;
+    case 27:
+      attributes.add &= ~COMMON_LVB_REVERSE_VIDEO;
+      attributes.remove |= COMMON_LVB_REVERSE_VIDEO;
+      break;
+    case 30:
+    case 31:
+    case 32:
+    case 33:
+    case 34:
+    case 35:
+    case 36:
+    case 37: {
+      constexpr std::uint16_t foreground =
+        FOREGROUND_RED | FOREGROUND_GREEN | FOREGROUND_BLUE;
+      attributes.add &= ~foreground;
+      int color = value - 30;
+      if (color & 1)
+        attributes.add |= FOREGROUND_RED;
+      if (color & 2)
+        attributes.add |= FOREGROUND_GREEN;
+      if (color & 4)
+        attributes.add |= FOREGROUND_BLUE;
+      attributes.remove |= foreground;
+      break;
+    }
+    case 38:
+    case 48:
+      return attributes;
+    case 39:
+      attributes.add |= FOREGROUND_RED | FOREGROUND_GREEN | FOREGROUND_BLUE;
+      attributes.remove |= FOREGROUND_RED | FOREGROUND_GREEN | FOREGROUND_BLUE;
+      break;
+    case 40:
+    case 41:
+    case 42:
+    case 43:
+    case 44:
+    case 45:
+    case 46:
+    case 47: {
+      constexpr std::uint16_t background =
+        BACKGROUND_RED | BACKGROUND_GREEN | BACKGROUND_BLUE;
+      attributes.add &= ~background;
+      int color = value - 40;
+      if (color & 1)
+        attributes.add |= BACKGROUND_RED;
+      if (color & 2)
+        attributes.add |= BACKGROUND_GREEN;
+      if (color & 4)
+        attributes.add |= BACKGROUND_BLUE;
+      attributes.remove |= background;
+      break;
+    }
+    case 49:
+      attributes.add &= ~(BACKGROUND_RED | BACKGROUND_GREEN | BACKGROUND_BLUE);
+      attributes.remove |= BACKGROUND_RED | BACKGROUND_GREEN | BACKGROUND_BLUE;
+      break;
+    }
+
+    if (end == std::string_view::npos)
+      break;
+    pos = end + 1;
+  } while (pos <= parameters.size());
+
+  return attributes;
+}
+
+std::optional<int>
+parse_erase_line_mode(std::string_view parameters)
+{
+  if (parameters.empty())
+    return 0;
+  int mode;
+  auto result = std::from_chars(
+    parameters.data(), parameters.data() + parameters.size(), mode);
+  if (result.ec != std::errc()
+      || result.ptr != parameters.data() + parameters.size()) {
+    return std::nullopt;
+  }
+  return mode;
+}
+
+// Convert `text` to UTF-16. Returns std::nullopt if `text` is not valid UTF-8,
+// in which case it should be written as is.
+std::optional<std::wstring>
+utf8_to_utf16(std::string_view text)
+{
+  const int utf8_size = static_cast<int>(text.size());
+  const int utf16_size = MultiByteToWideChar(
+    CP_UTF8, MB_ERR_INVALID_CHARS, text.data(), utf8_size, nullptr, 0);
+  if (utf16_size <= 0) {
+    return std::nullopt;
+  }
+
+  std::wstring result(utf16_size, L'\0');
+  MultiByteToWideChar(CP_UTF8,
+                      MB_ERR_INVALID_CHARS,
+                      text.data(),
+                      utf8_size,
+                      result.data(),
+                      utf16_size);
+  return result;
+}
+#endif
 
 // Search for the first match of the following regular expression:
 //
@@ -44,27 +210,156 @@ namespace {
 std::string_view
 find_first_ansi_csi_seq(std::string_view string)
 {
+  for (size_t start = string.find('\x1b'); start != std::string_view::npos;
+       start = string.find('\x1b', start + 1)) {
+    if (start + 1 >= string.length() || string[start + 1] != '[') {
+      continue;
+    }
+    size_t pos = start + 2;
+    while (pos < string.length() && string[pos] >= 0x30
+           && string[pos] <= 0x3f) {
+      ++pos;
+    }
+    while (pos < string.length() && string[pos] >= 0x20
+           && string[pos] <= 0x2f) {
+      ++pos;
+    }
+    if (pos < string.length() && (string[pos] == 'K' || string[pos] == 'm')) {
+      return string.substr(start, pos + 1 - start);
+    }
+  }
+  return {};
+}
+
+// Search for the first OSC 8 (hyperlink) sequence, i.e. "\x1b]8;" terminated by
+// BEL ("\x07") or ST ("\x1b\\").
+std::string_view
+find_first_ansi_osc8_seq(std::string_view string)
+{
+  const size_t start = string.find("\x1b]8;");
+  if (start == std::string_view::npos) {
+    return {};
+  }
+  for (size_t pos = start + 4; pos < string.length(); ++pos) {
+    if (string[pos] == '\x07') {
+      return string.substr(start, pos + 1 - start);
+    }
+    if (string[pos] == '\x1b' && pos + 1 < string.length()
+        && string[pos + 1] == '\\') {
+      return string.substr(start, pos + 2 - start);
+    }
+  }
+  return {};
+}
+
+// Return `string` with all sequences found by `find_seq` removed.
+std::string
+strip_seqs(std::string_view string,
+           std::string_view (*find_seq)(std::string_view))
+{
+  std::string result;
+  for (auto seq = find_seq(string); !seq.empty(); seq = find_seq(string)) {
+    const size_t seq_pos = seq.data() - string.data();
+    result.append(string.substr(0, seq_pos));
+    string.remove_prefix(seq_pos + seq.length());
+  }
+  result.append(string);
+  return result;
+}
+
+#ifdef _WIN32
+void
+write_console_data(int fd, std::string_view data)
+{
+  HANDLE handle = reinterpret_cast<HANDLE>(_get_osfhandle(fd));
+  DWORD mode;
+  if (GetConsoleMode(handle, &mode)) {
+    if (auto utf16 = utf8_to_utf16(data)) {
+      size_t pos = 0;
+      while (pos < utf16->size()) {
+        DWORD written;
+        if (!WriteConsoleW(handle,
+                           utf16->data() + pos,
+                           static_cast<DWORD>(utf16->size() - pos),
+                           &written,
+                           nullptr)
+            || written == 0) {
+          throw core::Error(FMT("Failed to write to fd {}: {}",
+                                fd,
+                                util::win32_error_message(GetLastError())));
+        }
+        pos += written;
+      }
+      return;
+    }
+  }
+
+  util::throw_on_error<core::Error>(
+    util::write_fd(fd, data.data(), data.length()),
+    FMT("Failed to write to fd {}: ", fd));
+}
+
+void
+apply_sgr(HANDLE handle, std::string_view parameters)
+{
+  auto attributes = parse_sgr_for_console(parameters);
+
+  CONSOLE_SCREEN_BUFFER_INFO info;
+  if (attributes.remove != static_cast<WORD>(-1)
+      && GetConsoleScreenBufferInfo(handle, &info)) {
+    attributes.add |= info.wAttributes & ~attributes.remove;
+  }
+  if (attributes.add & COMMON_LVB_REVERSE_VIDEO) {
+    attributes.add = static_cast<WORD>((attributes.add & 0xff00)
+                                       | ((attributes.add & 0x00f0) >> 4)
+                                       | ((attributes.add & 0x000f) << 4));
+    attributes.add &= ~COMMON_LVB_REVERSE_VIDEO;
+  }
+  SetConsoleTextAttribute(handle, attributes.add);
+}
+
+void
+translate_ansi_to_console(std::string_view text, int fd)
+{
+  HANDLE handle = reinterpret_cast<HANDLE>(_get_osfhandle(fd));
   size_t pos = 0;
-  while (pos < string.length() && string[pos] != 0x1b) {
-    ++pos;
-  }
-  if (pos + 1 >= string.length() || string[pos + 1] != '[') {
-    return {};
-  }
-  size_t start = pos;
-  pos += 2;
-  while (pos < string.length() && string[pos] >= 0x30 && string[pos] <= 0x3f) {
-    ++pos;
-  }
-  while (pos < string.length() && string[pos] >= 0x20 && string[pos] <= 0x2f) {
-    ++pos;
-  }
-  if (pos < string.length() && (string[pos] == 'K' || string[pos] == 'm')) {
-    return string.substr(start, pos + 1 - start);
-  } else {
-    return {};
+  while (pos < text.size()) {
+    auto sequence = find_first_ansi_csi_seq(text.substr(pos));
+    if (sequence.empty()) {
+      write_console_data(fd, text.substr(pos));
+      break;
+    }
+
+    size_t sequence_pos = sequence.data() - text.data();
+    write_console_data(fd, text.substr(pos, sequence_pos - pos));
+    auto parameters = sequence.substr(2, sequence.size() - 3);
+    if (sequence.back() == 'm') {
+      apply_sgr(handle, parameters);
+    } else if (sequence.back() == 'K') {
+      CONSOLE_SCREEN_BUFFER_INFO info;
+      auto mode = parse_erase_line_mode(parameters);
+      if (mode && GetConsoleScreenBufferInfo(handle, &info)) {
+        COORD start = info.dwCursorPosition;
+        DWORD count;
+        if (*mode == 0) {
+          count = info.dwSize.X - info.dwCursorPosition.X;
+        } else if (*mode == 1) {
+          start.X = 0;
+          count = info.dwCursorPosition.X + 1;
+        } else {
+          start.X = 0;
+          count = info.dwSize.X;
+        }
+        DWORD written;
+        FillConsoleOutputCharacterW(handle, L' ', count, start, &written);
+        FillConsoleOutputAttribute(
+          handle, info.wAttributes, count, start, &written);
+      }
+    }
+    pos = sequence_pos + sequence.size();
   }
 }
+#endif
 
 } // namespace
 
@@ -201,36 +496,49 @@ send_to_console(const Context& ctx, std::string_view text, int fd)
     text_to_send = modified_text;
   }
 
+  if (ctx.args_info.strip_diagnostics_urls) {
+    modified_text = strip_ansi_osc8_seqs(text_to_send);
+    text_to_send = modified_text;
+  }
+
   if (ctx.config.absolute_paths_in_stderr()) {
     modified_text = rewrite_stderr_to_absolute_paths(text_to_send);
     text_to_send = modified_text;
   }
 
+#ifdef _WIN32
+  DWORD console_mode;
+  HANDLE handle = reinterpret_cast<HANDLE>(_get_osfhandle(fd));
+  const bool translate_colors =
+    ctx.args_info.translate_diagnostics_colors
+    && GetConsoleMode(handle, &console_mode)
+#  ifdef ENABLE_VIRTUAL_TERMINAL_PROCESSING
+    && !(console_mode & ENABLE_VIRTUAL_TERMINAL_PROCESSING)
+#  endif
+    ;
+  if (translate_colors) {
+    // Win32 console operations can't display URLs, so drop them.
+    translate_ansi_to_console(strip_ansi_osc8_seqs(text_to_send), fd);
+  } else {
+    write_console_data(fd, text_to_send);
+  }
+#else
   util::throw_on_error<core::Error>(
     util::write_fd(fd, text_to_send.data(), text_to_send.length()),
     FMT("Failed to write to fd {}: ", fd));
+#endif
 }
 
 std::string
 strip_ansi_csi_seqs(std::string_view string)
 {
-  size_t pos = 0;
-  std::string result;
+  return strip_seqs(string, find_first_ansi_csi_seq);
+}
 
-  while (true) {
-    auto seq_span = find_first_ansi_csi_seq(string.substr(pos));
-    auto data_start = string.data() + pos;
-    auto data_length =
-      seq_span.empty() ? string.length() - pos : seq_span.data() - data_start;
-    result.append(data_start, data_length);
-    if (seq_span.empty()) {
-      // Reached tail.
-      break;
-    }
-    pos += data_length + seq_span.length();
-  }
-
-  return result;
+std::string
+strip_ansi_osc8_seqs(std::string_view string)
+{
+  return strip_seqs(string, find_first_ansi_osc8_seq);
 }
 
 std::size_t

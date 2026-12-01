@@ -24,6 +24,7 @@
 #include <ccache/util/filesystem.hpp>
 #include <ccache/util/format.hpp>
 #include <ccache/util/path.hpp>
+#include <ccache/util/process.hpp>
 #include <ccache/util/wincompat.hpp>
 
 #include <doctest/doctest.h>
@@ -44,8 +45,8 @@ TEST_SUITE_BEGIN("ccache");
 
 // Wraps find_compiler in a test friendly interface.
 static std::string
-helper(bool masquerading_as_compiler,
-       const char* args,
+helper(bool invoked_as_masquerade,
+       std::string_view args,
        const char* config_compiler,
        const char* find_executable_return_string = nullptr)
 {
@@ -58,7 +59,7 @@ helper(bool masquerading_as_compiler,
   Context ctx;
   ctx.config.set_compiler(config_compiler);
   ctx.orig_args = Args::from_string(args);
-  find_compiler(ctx, find_executable_stub, masquerading_as_compiler);
+  find_compiler(ctx, find_executable_stub, invoked_as_masquerade);
   return ctx.orig_args.to_string();
 }
 
@@ -69,7 +70,7 @@ TEST_CASE("split_argv")
   SUBCASE("empty")
   {
     argv_parts = split_argv(0, nullptr);
-    CHECK(argv_parts.masquerading_as_compiler);
+    CHECK(argv_parts.invoked_as_masquerade);
     CHECK(argv_parts.config_settings.empty());
     CHECK(argv_parts.compiler_and_args.empty());
   }
@@ -78,7 +79,7 @@ TEST_CASE("split_argv")
   {
     const char* const argv[] = {"ccache"};
     argv_parts = split_argv(std::size(argv), argv);
-    CHECK(!argv_parts.masquerading_as_compiler);
+    CHECK(!argv_parts.invoked_as_masquerade);
     CHECK(argv_parts.config_settings.empty());
     CHECK(argv_parts.compiler_and_args.empty());
   }
@@ -87,7 +88,7 @@ TEST_CASE("split_argv")
   {
     const char* const argv[] = {"ccache", "gcc", "-c", "test.c"};
     argv_parts = split_argv(std::size(argv), argv);
-    CHECK(!argv_parts.masquerading_as_compiler);
+    CHECK(!argv_parts.invoked_as_masquerade);
     CHECK(argv_parts.config_settings.empty());
     CHECK(argv_parts.compiler_and_args == Args::from_string("gcc -c test.c"));
   }
@@ -96,7 +97,7 @@ TEST_CASE("split_argv")
   {
     const char* const argv[] = {"ccache", "foo=bar"};
     argv_parts = split_argv(std::size(argv), argv);
-    CHECK(!argv_parts.masquerading_as_compiler);
+    CHECK(!argv_parts.invoked_as_masquerade);
     CHECK(argv_parts.config_settings == std::vector<std::string>{"foo=bar"});
     CHECK(argv_parts.compiler_and_args.empty());
   }
@@ -105,7 +106,7 @@ TEST_CASE("split_argv")
   {
     const char* const argv[] = {"ccache", "a=b", "c = d", "/usr/bin/gcc"};
     argv_parts = split_argv(std::size(argv), argv);
-    CHECK(!argv_parts.masquerading_as_compiler);
+    CHECK(!argv_parts.invoked_as_masquerade);
     CHECK(argv_parts.config_settings
           == std::vector<std::string>{"a=b", "c = d"});
     CHECK(argv_parts.compiler_and_args == Args::from_string("/usr/bin/gcc"));
@@ -115,7 +116,7 @@ TEST_CASE("split_argv")
   {
     const char* const argv[] = {"ccache", "a=b/ccache", "/usr/bin/gcc"};
     argv_parts = split_argv(std::size(argv), argv);
-    CHECK(!argv_parts.masquerading_as_compiler);
+    CHECK(!argv_parts.invoked_as_masquerade);
     CHECK(argv_parts.config_settings == std::vector<std::string>{"a=b/ccache"});
     CHECK(argv_parts.compiler_and_args == Args::from_string("/usr/bin/gcc"));
   }
@@ -174,6 +175,46 @@ TEST_CASE("find_compiler")
     CHECK(helper(false, "rel/gcc", "config") == "resolved_config");
     CHECK(helper(false, "/abs/gcc", "config") == "resolved_config");
   }
+
+#ifndef _WIN32
+  SUBCASE("masquerade symlink")
+  {
+    TestContext test_context;
+    const auto cwd = *fs::current_path();
+    REQUIRE(util::write_file(cwd / "ccache", ""));
+    REQUIRE(fs::create_symlink("ccache", cwd / "c++"));
+
+    CHECK(helper(false, "./c++", "") == "resolved_c++");
+    CHECK(helper(false, (cwd / "c++").string(), "") == "resolved_c++");
+
+    // No real compiler behind the masquerade name.
+    CHECK_THROWS(helper(false, "./c++", "", ""));
+
+    // A configured compiler takes precedence over masquerade resolution.
+    CHECK(helper(false, "./c++", "config") == "resolved_config");
+    CHECK(helper(false, "./c++", "/abs/config") == "/abs/config");
+  }
+
+  SUBCASE("masquerade hard link")
+  {
+    TestContext test_context;
+    const auto cwd = *fs::current_path();
+    REQUIRE(fs::create_hard_link(util::get_executable_path(), cwd / "c++"));
+
+    CHECK(helper(false, "./c++", "") == "resolved_c++");
+  }
+
+  SUBCASE("compiler symlink")
+  {
+    TestContext test_context;
+    const auto cwd = *fs::current_path();
+    REQUIRE(util::write_file(cwd / "real-cc", ""));
+    REQUIRE(fs::create_symlink("real-cc", cwd / "cc"));
+
+    CHECK(helper(false, "./cc", "") == "./cc");
+    CHECK(helper(false, (cwd / "cc").string(), "") == (cwd / "cc").string());
+  }
+#endif
 }
 
 TEST_CASE("guess_compiler")
@@ -264,18 +305,18 @@ TEST_CASE("guess_compiler")
 #endif
 }
 
-TEST_CASE("is_ccache_executable")
+TEST_CASE("looks_like_ccache_executable")
 {
-  CHECK(is_ccache_executable("ccache"));
-  CHECK(is_ccache_executable("ccache-1.2.3"));
-  CHECK(!is_ccache_executable("fooccache"));
-  CHECK(!is_ccache_executable("gcc"));
+  CHECK(looks_like_ccache_executable("ccache"));
+  CHECK(looks_like_ccache_executable("ccache-1.2.3"));
+  CHECK(!looks_like_ccache_executable("fooccache"));
+  CHECK(!looks_like_ccache_executable("gcc"));
 #ifdef _WIN32
-  CHECK(is_ccache_executable("CCACHE"));
-  CHECK(is_ccache_executable("CCACHE.exe"));
-  CHECK(is_ccache_executable("CCACHE-1.2.3"));
-  CHECK(is_ccache_executable("CCACHE.EXE"));
-  CHECK(is_ccache_executable("CCACHE-1.2.3.EXE"));
+  CHECK(looks_like_ccache_executable("CCACHE"));
+  CHECK(looks_like_ccache_executable("CCACHE.exe"));
+  CHECK(looks_like_ccache_executable("CCACHE-1.2.3"));
+  CHECK(looks_like_ccache_executable("CCACHE.EXE"));
+  CHECK(looks_like_ccache_executable("CCACHE-1.2.3.EXE"));
 #endif
 }
 

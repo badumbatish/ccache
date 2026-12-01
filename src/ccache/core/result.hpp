@@ -18,6 +18,7 @@
 
 #pragma once
 
+#include <ccache/core/exceptions.hpp>
 #include <ccache/core/serializer.hpp>
 #include <ccache/util/bytes.hpp>
 
@@ -153,6 +154,11 @@ Deserializer::Visitor::on_header(const Header& /*header*/)
 class Serializer : public core::Serializer
 {
 public:
+  class OutputFileChanged : public Error
+  {
+    using Error::Error;
+  };
+
   Serializer(const Config& config);
 
   // Register data to include in the result. The data must live until
@@ -165,7 +171,7 @@ public:
 
   // core::Serializer
   uint32_t serialized_size() const override;
-  void serialize(util::Bytes& output) override;
+  void serialize(const util::DataReceiver& receiver) override;
 
   static bool use_raw_files(const Config& config);
 
@@ -186,6 +192,7 @@ private:
   {
     FileType file_type;
     std::variant<std::span<const uint8_t>, std::string> data;
+    uint64_t embedded_file_size = 0;
   };
   std::vector<FileEntry> m_file_entries;
 

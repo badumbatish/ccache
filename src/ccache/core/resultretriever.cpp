@@ -22,6 +22,7 @@
 #include <ccache/context.hpp>
 #include <ccache/core/common.hpp>
 #include <ccache/core/exceptions.hpp>
+#include <ccache/core/statistic.hpp>
 #include <ccache/depfile.hpp>
 #include <ccache/util/direntry.hpp>
 #include <ccache/util/expected.hpp>
@@ -50,7 +51,7 @@ namespace core {
 
 using result::FileType;
 
-ResultRetriever::ResultRetriever(const Context& ctx,
+ResultRetriever::ResultRetriever(Context& ctx,
                                  std::optional<Hash::Digest> result_key)
   : m_ctx(ctx),
     m_result_key(result_key)
@@ -111,8 +112,13 @@ ResultRetriever::on_raw_file(uint8_t file_number,
     m_ctx.storage.local.get_raw_file_path(*m_result_key, file_number);
   DirEntry de(raw_file_path, DirEntry::LogOnError::yes);
   if (!de) {
+    m_ctx.storage.local.increment_statistic(Statistic::local_storage_error);
     throw Error(
       FMT("Failed to stat {}: {}", raw_file_path, strerror(de.error_number())));
+  }
+  if (!de.is_regular_file()) {
+    m_ctx.storage.local.increment_statistic(Statistic::local_storage_error);
+    throw Error(FMT("Not a regular file: {}", raw_file_path));
   }
   if (de.size() != file_size) {
     throw core::Error(
@@ -123,7 +129,9 @@ ResultRetriever::on_raw_file(uint8_t file_number,
   }
 
   const auto dest_path = get_dest_path(file_type);
-  if (!dest_path.empty()) {
+  if (util::is_dev_null_path(dest_path)) {
+    LOG("Not writing to {}", dest_path);
+  } else if (!dest_path.empty()) {
     try {
       m_ctx.storage.local.clone_hard_link_or_copy_file(
         raw_file_path, dest_path, false);
@@ -134,9 +142,13 @@ ResultRetriever::on_raw_file(uint8_t file_number,
                            e.what()));
     }
 
-    // Update modification timestamp to save the file from LRU cleanup (and, if
-    // hard-linked, to make the object file newer than the source file).
+    // Update modification timestamp to save the file from LRU cleanup.
     util::set_timestamps(raw_file_path);
+
+    // A copy or clone can keep the cache file's old timestamp (CopyFileExW on
+    // Windows does). Touching the cache file before restoring would round the
+    // output's timestamp to the cache file system's precision (2 s on FAT).
+    util::set_timestamps(dest_path);
   } else {
     // Should never happen.
     LOG("Did not copy {} since destination path is unknown for type {}",

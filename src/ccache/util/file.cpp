@@ -95,8 +95,10 @@ copy_file_impl(const fs::path& src,
   }
   unlink(util::pstr(dest).c_str());
   if (!CopyFileExW(src.c_str(), dst_cstr, nullptr, nullptr, nullptr, 0)) {
-    return tl::unexpected(
-      FMT("Failed to copy {} to {}: {}", src, dest, strerror(errno)));
+    return tl::unexpected(FMT("Failed to copy {} to {}: {}",
+                              src,
+                              dest,
+                              util::win32_error_message(GetLastError())));
   }
   return {};
 }
@@ -167,16 +169,37 @@ copy_file_impl(const fs::path& src,
     return tl::unexpected(FMT("Failed to stat {}: {}", src, strerror(errno)));
   }
   ssize_t bytes_left = dir_entry.size();
-  while (bytes_left > 0) {
-#    if defined(HAVE_SYS_SENDFILE_H)
-    ssize_t n = sendfile(*dst_fd, *src_fd, nullptr, bytes_left);
-#    elif defined(HAVE_COPY_FILE_RANGE)
-    ssize_t n =
-      copy_file_range(*src_fd, nullptr, *dst_fd, nullptr, bytes_left, 0);
+#    ifdef HAVE_COPY_FILE_RANGE
+  bool use_copy_file_range = true;
 #    endif
+  while (bytes_left > 0) {
+    ssize_t n;
+#    ifdef HAVE_COPY_FILE_RANGE
+    if (use_copy_file_range) {
+      n = copy_file_range(*src_fd, nullptr, *dst_fd, nullptr, bytes_left, 0);
+      if (n == 0 || (n < 0 && errno != EINTR)) {
+        use_copy_file_range = false;
+        continue;
+      }
+    } else
+#    endif
+    {
+#    ifdef HAVE_SYS_SENDFILE_H
+      n = sendfile(*dst_fd, *src_fd, nullptr, bytes_left);
+#    else
+      return copy_fd(*src_fd, *dst_fd);
+#    endif
+    }
+    if (n == 0) {
+      // Reached EOF early.
+      return {};
+    }
     if (n < 0) {
       switch (errno) {
+      case EINTR:
+        continue;
       case EINVAL:
+      case EOPNOTSUPP:
       case EXDEV:
       case ENOSYS:
         return copy_fd(*src_fd, *dst_fd);
@@ -199,10 +222,17 @@ tl::expected<void, std::string>
 copy_file(const fs::path& src, const fs::path& dest, ViaTmpFile via_tmp_file)
 {
   fs::path tmp_file;
-  TRY(copy_file_impl(src, dest, via_tmp_file, tmp_file));
+  auto copy_result = copy_file_impl(src, dest, via_tmp_file, tmp_file);
+  if (!copy_result) {
+    if (!tmp_file.empty()) {
+      std::ignore = util::remove(tmp_file);
+    }
+    return copy_result;
+  }
   if (via_tmp_file == ViaTmpFile::yes) {
     const auto result = fs::rename(tmp_file, dest);
     if (!result) {
+      std::ignore = util::remove(tmp_file);
       return tl::unexpected(FMT("Failed to rename {} to {}: {}",
                                 tmp_file,
                                 dest,
@@ -324,7 +354,7 @@ has_utf16_le_bom(std::string_view text)
 #endif
 
 template<typename T>
-tl::expected<T, std::string>
+tl::expected<T, IoError>
 read_file(const fs::path& path, size_t size_hint)
 {
   const int open_flags = [] {
@@ -336,19 +366,26 @@ read_file(const fs::path& path, size_t size_hint)
   }();
   Fd fd(open(util::pstr(path).c_str(), open_flags));
   if (!fd) {
-    return tl::unexpected(strerror(errno));
+    const std::error_code error(errno, std::generic_category());
+    return tl::unexpected(IoError{error, error.message()});
   }
 
   if (size_hint == 0) {
 #ifdef _WIN32
     LARGE_INTEGER file_size;
-    GetFileSizeEx(reinterpret_cast<HANDLE>(_get_osfhandle(fd.get())),
-                  &file_size);
+    if (!GetFileSizeEx(reinterpret_cast<HANDLE>(_get_osfhandle(fd.get())),
+                       &file_size)) {
+      const auto error = GetLastError();
+      return tl::unexpected(
+        IoError{std::error_code(error, std::system_category()),
+                util::win32_error_message(error)});
+    }
     size_hint = static_cast<size_t>(file_size.QuadPart);
 #else
     DirEntry de(path, *fd);
     if (!de) {
-      return tl::unexpected(strerror(errno));
+      const std::error_code error(de.error_number(), std::generic_category());
+      return tl::unexpected(IoError{error, error.message()});
     }
     size_hint = de.size();
 #endif
@@ -357,7 +394,8 @@ read_file(const fs::path& path, size_t size_hint)
   if (size_hint > std::numeric_limits<size_t>::max() / 4) {
     // Too large value on a 32-bit system won't work well, better bail.
     return tl::unexpected(
-      FMT("too large file: {} ({} bytes)", path, size_hint));
+      IoError{std::make_error_code(std::errc::file_too_large),
+              FMT("too large file: {} ({} bytes)", path, size_hint)});
   }
 
   int64_t ret = 0;
@@ -380,7 +418,8 @@ read_file(const fs::path& path, size_t size_hint)
   }
 
   if (ret == -1) {
-    return tl::unexpected(strerror(errno));
+    const std::error_code error(errno, std::generic_category());
+    return tl::unexpected(IoError{error, error.message()});
   }
 
   result.resize(pos);
@@ -402,10 +441,12 @@ read_file(const fs::path& path, size_t size_hint)
                                                 nullptr,
                                                 nullptr);
       if (utf8_size <= 0) {
+        const auto error = GetLastError();
         return tl::unexpected(
-          FMT("Failed to convert {} from UTF-16LE to UTF-8: {}",
-              path,
-              util::win32_error_message(GetLastError())));
+          IoError{std::error_code(error, std::system_category()),
+                  FMT("Failed to convert {} from UTF-16LE to UTF-8: {}",
+                      path,
+                      util::win32_error_message(error))});
       }
 
       std::string utf8(utf8_size, '\0');
@@ -426,13 +467,13 @@ read_file(const fs::path& path, size_t size_hint)
   return result;
 }
 
-template tl::expected<Bytes, std::string> read_file(const fs::path& path,
-                                                    size_t size_hint);
+template tl::expected<Bytes, IoError> read_file(const fs::path& path,
+                                                size_t size_hint);
 
-template tl::expected<std::string, std::string> read_file(const fs::path& path,
-                                                          size_t size_hint);
+template tl::expected<std::string, IoError> read_file(const fs::path& path,
+                                                      size_t size_hint);
 
-template tl::expected<std::vector<uint8_t>, std::string>
+template tl::expected<std::vector<uint8_t>, IoError>
 read_file(const fs::path& path, size_t size_hint);
 
 template<typename T>
@@ -561,6 +602,29 @@ set_timestamps(const fs::path& path,
     atime_mtime[1].tv_usec = util::nsec_part(*mtime) / 1000;
   }
   utimes(util::pstr(path).c_str(), mtime ? atime_mtime : nullptr);
+#elif defined(_WIN32)
+  // utime() only has a resolution of one second on Windows.
+  const auto to_filetime = [](TimePoint tp) {
+    // FILETIME counts 100 ns intervals since 1601-01-01.
+    const uint64_t v =
+      static_cast<uint64_t>(util::nsec_tot(tp) / 100) + 116444736000000000;
+    return FILETIME{static_cast<DWORD>(v), static_cast<DWORD>(v >> 32)};
+  };
+  const TimePoint new_mtime = mtime ? *mtime : util::now();
+  const FILETIME mtime_ft = to_filetime(new_mtime);
+  const FILETIME atime_ft = to_filetime(mtime && atime ? *atime : new_mtime);
+  HANDLE handle =
+    CreateFileW(path.c_str(),
+                FILE_WRITE_ATTRIBUTES,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                nullptr,
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS,
+                nullptr);
+  if (handle != INVALID_HANDLE_VALUE) {
+    SetFileTime(handle, nullptr, &atime_ft, &mtime_ft);
+    CloseHandle(handle);
+  }
 #else
   utimbuf atime_mtime;
   if (mtime) {

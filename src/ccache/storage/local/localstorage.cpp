@@ -96,7 +96,7 @@ namespace storage::local {
 
 // How often (in seconds) to scan $CCACHE_DIR/tmp for left-over temporary
 // files.
-const auto k_tempdir_cleanup_interval = 2 * 24 * 60 * 60s; // C++20: 2d
+const auto k_tempdir_cleanup_interval = std::chrono::days{2};
 
 // Maximum files per cache directory. This constant is somewhat arbitrarily
 // chosen to be large enough to avoid unnecessary cache levels but small enough
@@ -259,7 +259,12 @@ clone_file(const fs::path& src, const fs::path& dest, bool via_tmp_file)
   }
 
   if (ioctl(*dest_fd, FICLONE, *src_fd) != 0) {
-    throw core::Error(strerror(errno));
+    const int error = errno;
+    if (via_tmp_file) {
+      dest_fd.close();
+      std::ignore = util::remove(tmp_file);
+    }
+    throw core::Error(strerror(error));
   }
 
   dest_fd.close();
@@ -268,6 +273,7 @@ clone_file(const fs::path& src, const fs::path& dest, bool via_tmp_file)
   if (via_tmp_file) {
     const auto result = fs::rename(tmp_file, dest);
     if (!result) {
+      std::ignore = util::remove(tmp_file);
       throw core::Error(FMT("failed to rename {} to {}: {}",
                             tmp_file,
                             dest,
@@ -507,7 +513,7 @@ LocalStorage::get(const Hash::Digest& key, const core::CacheEntryType type)
 
   const auto cache_file = look_up_cache_file(key);
   if (cache_file.dir_entry.is_regular_file()) {
-    const auto value = util::read_file<util::Bytes>(cache_file.path);
+    auto value = util::read_file<util::Bytes>(cache_file.path);
     if (value) {
       LOG("Retrieved {} from local storage ({})",
           util::format_base16(key),
@@ -516,10 +522,15 @@ LocalStorage::get(const Hash::Digest& key, const core::CacheEntryType type)
       // Update modification timestamp to save file from LRU cleanup.
       util::set_timestamps(cache_file.path);
 
-      return_value = *value;
+      return_value = std::move(*value);
     } else {
-      LOG("Failed to read {}: {}", cache_file.path, value.error());
+      LOG("Failed to read {}: {}", cache_file.path, value.error().message);
+      if (value.error().code != std::errc::no_such_file_or_directory) {
+        increment_statistic(Statistic::local_storage_error);
+      }
     }
+  } else if (cache_file.lookup_failed) {
+    increment_statistic(Statistic::local_storage_error);
   } else {
     LOG("No {} in local storage", util::format_base16(key));
   }
@@ -553,11 +564,13 @@ LocalStorage::put(const Hash::Digest& key,
     result_file.flush();
     if (!l2_content_lock.acquire()) {
       LOG("Not storing {} due to lock failure", cache_file.path);
+      increment_statistic(Statistic::local_storage_error);
       return;
     }
     result_file.commit();
   } catch (core::Error& e) {
     LOG("Failed to write to {}: {}", cache_file.path, e.what());
+    increment_statistic(Statistic::local_storage_error);
     return;
   }
 
@@ -1085,18 +1098,26 @@ LocalStorage::look_up_cache_file(const Hash::Digest& key) const
 {
   const auto key_string = util::format_base16(key);
 
+  bool lookup_failed = false;
   for (uint8_t level = k_min_cache_levels; level <= k_max_cache_levels;
        ++level) {
     const auto path = get_path_in_cache(level, key_string);
     DirEntry dir_entry(path);
     if (dir_entry.is_regular_file()) {
-      return {path, dir_entry, level};
+      return {path, dir_entry, level, false};
+    }
+    const int error = dir_entry.error_number();
+    if (error != ENOENT) {
+      lookup_failed = true;
+      LOG("Failed to look up {}: {}",
+          path,
+          error == 0 ? "Not a regular file" : strerror(error));
     }
   }
 
   const auto shallowest_path =
     get_path_in_cache(k_min_cache_levels, key_string);
-  return {shallowest_path, DirEntry(), k_min_cache_levels};
+  return {shallowest_path, DirEntry(), k_min_cache_levels, lookup_failed};
 }
 
 StatsFile

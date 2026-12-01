@@ -49,9 +49,14 @@ bold() {
 }
 
 test_failed_internal() {
-    # Called from functions inside this file, so skip the first caller:
-    local line="$(caller 1)"
-    line=" (line ${line%% *})"
+    local line
+    if [[ $1 = --no-line ]]; then
+        shift
+    else
+        # Called from functions inside this file, so skip the first caller:
+        line="$(caller 1)"
+        line=" (line ${line%% *})"
+    fi
 
     if [ ! -z "${CI}" ]
     then
@@ -108,6 +113,13 @@ test_failed() {
     test_failed_internal "$@"
 }
 
+check_no_stderr() {
+    if [[ -z ${SHOW_STDERR:-} && -s $UNEXPECTED_STDERR ]]; then
+        local stderr=$(<"$UNEXPECTED_STDERR")
+        test_failed_internal --no-line "Unexpected stderr:\n$stderr"
+    fi
+}
+
 find_compiler() {
     local name=$1
     perl -e '
@@ -156,6 +168,14 @@ generate_code() {
     for ((i = 1; i <= nlines; i++)); do
         echo "int foo_$i(int x) { return x; }" >>$outfile
     done
+}
+
+file_storage_url() {
+    if $HOST_OS_WINDOWS; then
+        echo "file:///$(cygpath -m "$1")"
+    else
+        echo "file:$1"
+    fi
 }
 
 remove_cache() {
@@ -303,7 +323,7 @@ expect_different_content() {
 }
 
 is_equal_object_files() {
-    if $HOST_OS_LINUX && $COMPILER_TYPE_CLANG; then
+    if $HOST_OS_LINUX; then
         if ! command -v eu-elfcmp >/dev/null; then
             test_failed_internal "Please install elfutils to get eu-elfcmp"
         fi
@@ -313,7 +333,10 @@ is_equal_object_files() {
         elfdump -a -w "$2".dump "$2"
         # these were the elfdump fields that seemed to differ (empirically)
         diff -I e_shoff -I sh_size -I st_name "$1".dump "$2".dump > /dev/null
-    elif $HOST_OS_WINDOWS && command -v dumpbin.exe >/dev/null; then
+    elif $HOST_OS_WINDOWS; then
+        if ! command -v dumpbin.exe >/dev/null; then
+            test_failed_internal "Please install dumpbin.exe"
+        fi
         # Filter out fields that are affected by compilation time or source
         # filename.
         local awk_filter='
@@ -499,6 +522,7 @@ run_suite() {
     local suite_name=$1
 
     CURRENT_SUITE=$suite_name
+    CURRENT_TEST="suite setup"
 
     cd $ABS_TESTDIR
     rm -rf $ABS_TESTDIR/fixture
@@ -511,6 +535,7 @@ run_suite() {
         local skip_reason="$(SUITE_${suite_name}_PROBE)"
         cd $ABS_TESTDIR
         rm -rf $ABS_TESTDIR/probe
+        check_no_stderr
         if [ -n "$skip_reason" ]; then
             echo "Skipped test suite $suite_name [$skip_reason]"
             if [ -n "$EXIT_IF_SKIPPED" ]; then
@@ -525,9 +550,11 @@ run_suite() {
         echo
     fi
     SUITE_$suite_name
-    echo
 
     terminate_all_children
+    check_no_stderr
+
+    echo
 
     return 0
 }
@@ -541,10 +568,12 @@ terminate_all_children() {
 }
 
 TEST() {
+    terminate_all_children
+    check_no_stderr
+
     CURRENT_TEST=$1
     CCACHE_COMPILE="$CCACHE $COMPILER"
 
-    terminate_all_children
     reset_environment
 
     if $verbose; then
@@ -622,10 +651,6 @@ COMPILER_TYPE_GCC=false
 COMPILER_USES_LLVM=false
 COMPILER_USES_MINGW=false
 COMPILER_USES_MSVC=false
-
-ABS_ROOT_DIR="$(cd $(dirname "$0"); pwd)"
-readonly HTTP_CLIENT="${ABS_ROOT_DIR}/http-client"
-readonly HTTP_SERVER="${ABS_ROOT_DIR}/http-server"
 
 HOST_OS_APPLE=false
 HOST_OS_LINUX=false
@@ -746,6 +771,16 @@ ABS_TESTDIR=$PWD/$TESTDIR
 rm -rf $TESTDIR
 mkdir -p $TESTDIR
 
+CURRENT_SUITE="test runner"
+CURRENT_TEST="global setup"
+
+# Capture stderr from test suite probes and tests
+UNEXPECTED_STDERR="$ABS_TESTDIR/unexpected-stderr"
+exec 3>&2
+if [[ -z ${SHOW_STDERR:-} ]]; then
+    exec 2>"$UNEXPECTED_STDERR"
+fi
+
 START_PWD="$PWD"
 symlink_testdir_on_failure() {
     cd "$START_PWD"
@@ -797,6 +832,8 @@ if [ -z "$suites" ]; then
     suites="$all_suites"
 fi
 
+check_no_stderr
+
 skipped=false
 for suite in $suites; do
     run_suite $suite
@@ -805,6 +842,10 @@ for suite in $suites; do
         break
     fi
 done
+
+# Restore stderr redirection
+exec 2>&3
+exec 3>&-
 
 cd /
 if [ -z "$KEEP_TESTDIR" ]; then

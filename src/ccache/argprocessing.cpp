@@ -43,8 +43,10 @@
 #include <cctype>
 #include <cstdint>
 #include <cstdlib>
+#include <filesystem>
 #include <iterator>
 #include <optional>
+#include <system_error>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -57,6 +59,7 @@ using util::DirEntry;
 namespace {
 
 enum class ColorDiagnostics : int8_t { never, automatic, always };
+enum class DiagnosticUrls : int8_t { never, automatic, always };
 
 // The dependency target in the dependency file is taken from the highest
 // priority source.
@@ -84,17 +87,22 @@ public:
   bool found_valid_Fp = false;
   bool found_syntax_only = false;
   ColorDiagnostics color_diagnostics = ColorDiagnostics::automatic;
+  DiagnosticUrls diagnostic_urls = DiagnosticUrls::automatic;
   std::unordered_map<std::string, std::vector<std::string>> xarch_args;
   bool found_mf_opt = false;
   bool found_wp_md_or_mmd_opt = false;
   bool found_md_or_mmd_opt = false;
   bool found_Wa_a_opt = false;
+  bool found_msvc_assembler_listing_opt = false;
+  bool msvc_assembler_listing_path_is_directory = false;
   bool rewrite_FI_args = false;
   bool output_sarif_is_directory = false;
 
   std::string explicit_language;             // As specified with -x.
   std::string input_charset_option;          // -finput-charset=...
   std::string last_seen_msvc_z_debug_option; // /Z7, /Zi or /ZI
+  std::string msvc_assembler_listing_extension;
+  fs::path msvc_assembler_listing_path;
 
   // Option that determines diagnostics format/output (-fdiagnostics-format=,
   // -fdiagnostics-add-output= or -fdiagnostics-set-output=). We currently
@@ -181,12 +189,77 @@ private:
   util::Args m_native_args;
 };
 
+#ifdef _WIN32
+bool
+stderr_is_console()
+{
+  DWORD mode;
+  return GetConsoleMode(reinterpret_cast<HANDLE>(_get_osfhandle(STDERR_FILENO)),
+                        &mode);
+}
+
+// Try to enable virtual terminal processing for the console attached to stderr.
+// Returns true if the console supports virtual terminal sequences afterwards.
+bool
+enable_virtual_terminal_processing()
+{
+#  ifdef ENABLE_VIRTUAL_TERMINAL_PROCESSING
+  HANDLE handle = reinterpret_cast<HANDLE>(_get_osfhandle(STDERR_FILENO));
+  DWORD mode;
+  if (!GetConsoleMode(handle, &mode)) {
+    return false;
+  }
+  return (mode & ENABLE_VIRTUAL_TERMINAL_PROCESSING)
+         || SetConsoleMode(handle,
+                           mode | ENABLE_PROCESSED_OUTPUT
+                             | ENABLE_VIRTUAL_TERMINAL_PROCESSING);
+#  else
+  return false;
+#  endif
+}
+#endif
+
 bool
 color_output_possible()
 {
+#ifdef _WIN32
+  return stderr_is_console();
+#else
   const char* term_env = getenv("TERM");
   return isatty(STDERR_FILENO) && term_env
          && util::to_lowercase(term_env) != "dumb";
+#endif
+}
+
+// Mirrors auto_enable_urls() in GCC's gcc/diagnostics/color.cc.
+bool
+diagnostic_urls_possible()
+{
+  if (!color_output_possible()) {
+    return false;
+  }
+#ifdef _WIN32
+  // URLs can't be translated to Win32 console operations.
+  if (!enable_virtual_terminal_processing()) {
+    return false;
+  }
+#endif
+
+  const char* color_term = getenv("COLORTERM");
+  if (color_term
+      && (std::string_view(color_term) == "xfce4-terminal"
+          || std::string_view(color_term) == "gnome-terminal")) {
+    return false;
+  }
+
+  if (getenv("GCC_URLS") || getenv("TERM_URLS")) {
+    return true;
+  }
+
+  const char* term = getenv("TERM");
+  return color_term || !term
+         || (std::string_view(term) != "xterm"
+             && std::string_view(term) != "linux");
 }
 
 bool
@@ -296,6 +369,7 @@ process_profiling_option(const Context& ctx,
 {
   static const std::vector<std::string> known_simple_options = {
     "-fprofile-correction",
+    "-fprofile-partial-training",
     "-fprofile-reorder-functions",
     "-fprofile-sample-accurate",
     "-fprofile-values",
@@ -520,6 +594,97 @@ is_msvc_show_includes_option(std::string_view arg)
          || arg == "-showIncludes:user" || arg == "/showIncludes:user";
 }
 
+struct MsvcModuleOption
+{
+  std::string_view name;
+  bool takes_arg;
+};
+
+// Returns the MSVC option for building or importing C++20 modules or header
+// units that `arg` (in dash form) is, if any. An option that takes an argument
+// also matches with the argument attached.
+const MsvcModuleOption*
+find_msvc_module_option(std::string_view arg)
+{
+  static const MsvcModuleOption options[] = {
+    {"-experimental:module", false},
+    {"-exportHeader",        false},
+    {"-headerName:angle",    false},
+    {"-headerName:quote",    false},
+    {"-headerUnit",          true },
+    {"-headerUnit:angle",    true },
+    {"-headerUnit:quote",    true },
+    {"-ifcMap",              true },
+    {"-ifcOnly",             false},
+    {"-ifcOutput",           true },
+    {"-ifcSearchDir",        true },
+    {"-interface",           false},
+    {"-internalPartition",   false},
+    // Options of the experimental module support in older MSVC versions.
+    {"-module:output",       true },
+    {"-module:reference",    true },
+    {"-module:search",       true },
+    {"-module:stdIfcDir",    true },
+    {"-reference",           true },
+    {"-stdIfcDir",           true },
+    {"-translateInclude",    false},
+  };
+  const auto exact =
+    std::find_if(std::begin(options),
+                 std::end(options),
+                 [&](const auto& option) { return arg == option.name; });
+  if (exact != std::end(options)) {
+    return exact;
+  }
+  const auto attached = std::find_if(
+    std::begin(options), std::end(options), [&](const auto& option) {
+      return option.takes_arg && arg.starts_with(option.name);
+    });
+  return attached != std::end(options) ? attached : nullptr;
+}
+
+// Returns the module files with extension `extension` in `dir` that an import
+// can resolve to, sorted so that the hash does not depend on the order the
+// directory is read in, or an error if it cannot be determined which files the
+// compilation reads.
+tl::expected<std::vector<fs::path>, Statistic>
+find_module_files(const fs::path& dir, std::string_view extension)
+{
+  // A path that is missing or is not a directory has no module files for an
+  // import to resolve to.
+  if (!fs::is_directory(dir)) {
+    return std::vector<fs::path>{};
+  }
+
+  std::vector<fs::path> module_files;
+  try {
+    for (const auto& entry : fs::directory_iterator(dir)) {
+      // A case-insensitive file system serves any spelling of the extension to
+      // the compiler, which looks for <dir>/<module-name><extension>.
+      if (util::to_lowercase(util::pstr(entry.path().extension()).str())
+          != extension) {
+        continue;
+      }
+      // Anything the compiler cannot read as a module file is not an input: a
+      // directory can be named like one, and a symlink can dangle. The error
+      // code keeps the query from throwing.
+      std::error_code entry_ec;
+      if (entry.is_regular_file(entry_ec)) {
+        module_files.push_back(entry.path());
+      }
+    }
+  } catch (const std::filesystem::filesystem_error& e) {
+    // Any failure while iterating, including one that ends the scan part way
+    // through, leaves it unknown which files the compilation reads. Advancing
+    // the iterator throws, which would otherwise take down the whole
+    // invocation.
+    LOG("Failed to read module directory {}: {}", dir, e.what());
+    return tl::unexpected(Statistic::could_not_use_modules);
+  }
+  std::sort(module_files.begin(), module_files.end());
+  return module_files;
+}
+
 // Returns std::nullopt if the option wasn't recognized, otherwise the error
 // code (with Statistic::none for "no error").
 std::optional<Statistic>
@@ -555,6 +720,15 @@ process_option_arg(const Context& ctx,
   // Exit early if we notice a non-option argument right away.
   if (arg.empty() || (arg[0] != '-' && arg[0] != '@')) {
     return std::nullopt;
+  }
+
+  if (ctx.config.compiler_type() == CompilerType::clang_cl
+      && arg.starts_with("-clang:")) {
+    // clang-cl's /clang:<arg> option forwards any arg to the clang driver.
+    // Also, they are treated as if they were passed at the end of the command
+    // line. Too hard for now.
+    LOG("Compiler option {} is unsupported", args[i]);
+    return Statistic::unsupported_compiler_option;
   }
 
   if (arg == "-ivfsoverlay"
@@ -713,6 +887,54 @@ process_option_arg(const Context& ctx,
         }
       }
     }
+    if (state.found_Wa_a_opt && state.found_msvc_assembler_listing_opt) {
+      LOG("Multiple assembler listing options are not supported");
+      return Statistic::unsupported_compiler_option;
+    }
+  }
+
+  if (config.is_compiler_group_msvc() && arg.starts_with("-FA")) {
+    if (state.found_Wa_a_opt) {
+      LOG("Multiple assembler listing options are not supported");
+      return Statistic::unsupported_compiler_option;
+    }
+    state.found_msvc_assembler_listing_opt = true;
+    state.msvc_assembler_listing_extension =
+      config.compiler_type() == CompilerType::msvc
+          && arg.substr(3).find('c') != std::string_view::npos
+        ? ".cod"
+        : ".asm";
+    state.add_compiler_only_arg(args[i]);
+    return Statistic::none;
+  }
+
+  if (config.is_compiler_group_msvc() && arg.starts_with("-Fa")) {
+    if (state.found_Wa_a_opt) {
+      LOG("Multiple assembler listing options are not supported");
+      return Statistic::unsupported_compiler_option;
+    }
+    state.found_msvc_assembler_listing_opt = true;
+
+    const std::string_view path = std::string_view(arg).substr(3);
+    state.msvc_assembler_listing_path_is_directory =
+      path.ends_with('/') || path.ends_with('\\');
+    state.msvc_assembler_listing_path =
+      path.empty() ? fs::path{} : core::make_relative_path(ctx, path);
+
+    std::string rewritten_path = util::pstr(state.msvc_assembler_listing_path);
+    if (state.msvc_assembler_listing_path_is_directory
+        && !rewritten_path.ends_with('/') && !rewritten_path.ends_with('\\')) {
+      rewritten_path += path.back();
+    }
+    state.add_compiler_only_arg_no_hash(
+      FMT("{}{}", std::string_view(args[i]).substr(0, 3), rewritten_path));
+    return Statistic::none;
+  }
+
+  if (config.compiler_type() == CompilerType::msvc
+      && arg.starts_with("-dynamicdeopt")) {
+    LOG("Compiler option {} is unsupported", args[i]);
+    return Statistic::unsupported_compiler_option;
   }
 
   // Handle options that should not be passed to the preprocessor.
@@ -749,6 +971,20 @@ process_option_arg(const Context& ctx,
     return Statistic::none;
   }
 
+  // The IFC files that MSVC writes are not stored in the cache, and the IFC
+  // files of imported modules and header units are not part of the hash.
+  if (config.compiler_type() == CompilerType::msvc) {
+    if (const auto* option = find_msvc_module_option(arg)) {
+      LOG("Compiler option {} is unsupported", args[i]);
+      // Skip the argument so that an existing IFC file is not taken as an
+      // input file.
+      if (option->takes_arg && arg == option->name) {
+        ++i;
+      }
+      return Statistic::unsupported_compiler_option;
+    }
+  }
+
   // Modules are handled on demand as necessary in the background, so there is
   // no need to cache them, they can in practice be ignored. All that is needed
   // is to correctly depend also on module.modulemap files, and those are
@@ -768,6 +1004,7 @@ process_option_arg(const Context& ctx,
         " -fmodules to get hits");
       return Statistic::could_not_use_modules;
     }
+    args_info.using_modules = true;
   }
 
   if (arg == "-c" || arg == "--compile") { // --compile is NVCC
@@ -1186,6 +1423,41 @@ process_option_arg(const Context& ctx,
     return Statistic::none;
   }
 
+  if (arg == "-fprebuilt-implicit-modules"
+      && !config.sloppiness().contains(core::Sloppy::modules)) {
+    // Clang looks up implicit modules in a subdirectory layout named by
+    // hashes of compiler internals, so the module files read by the
+    // compilation cannot be determined.
+    LOG("You have to specify \"modules\" sloppiness when using {} to get hits",
+        args[i]);
+    return Statistic::could_not_use_modules;
+  }
+
+  if (arg.starts_with("-fprebuilt-module-path=")) {
+    // Clang resolves an import by looking for <dir>/<module-name>.pcm, not
+    // descending into subdirectories. The command line does not say which of
+    // those files the compilation reads, so all of them are hashed. This costs
+    // a hit when an unrelated module file in the same directory changes.
+    constexpr std::string_view prebuilt_module_path_flag =
+      "-fprebuilt-module-path=";
+    const std::string_view dir_arg =
+      std::string_view(arg).substr(prebuilt_module_path_flag.size());
+    // Clang resolves an empty value against the working directory, so the
+    // module files there are read and have to be hashed.
+    const fs::path dir(dir_arg.empty() ? std::string_view(".") : dir_arg);
+
+    auto module_files = find_module_files(dir, ".pcm");
+    if (!module_files) {
+      return module_files.error();
+    }
+    for (auto& module_file : *module_files) {
+      args_info.searched_module_files.push_back(std::move(module_file));
+    }
+
+    state.add_common_arg(args[i]);
+    return Statistic::none;
+  }
+
   if (arg.starts_with("-fmodule-file=")) {
     // -fmodule-file=<name>=<path> or -fmodule-file=<path> for explicit C++
     // module imports.
@@ -1373,6 +1645,25 @@ process_option_arg(const Context& ctx,
       state.color_diagnostics = ColorDiagnostics::automatic;
       state.add_compiler_only_arg_no_hash(args[i]);
       return Statistic::none;
+    } else if (arg == "-fdiagnostics-urls=always") {
+      state.diagnostic_urls = DiagnosticUrls::always;
+      state.add_compiler_only_arg_no_hash(args[i]);
+      return Statistic::none;
+    } else if (arg == "-fdiagnostics-urls=never") {
+      state.diagnostic_urls = DiagnosticUrls::never;
+      state.add_compiler_only_arg_no_hash(args[i]);
+      return Statistic::none;
+    } else if (arg == "-fdiagnostics-urls=auto") {
+      state.diagnostic_urls = DiagnosticUrls::automatic;
+      state.add_compiler_only_arg_no_hash(args[i]);
+      return Statistic::none;
+    } else if (arg == "-fdiagnostics-plain-output") {
+      // This implies -fdiagnostics-color=never and -fdiagnostics-urls=never,
+      // which the options forced by ccache would otherwise override. Don't
+      // return since the option also affects other parts of the output and
+      // therefore needs to be hashed.
+      state.color_diagnostics = ColorDiagnostics::never;
+      state.diagnostic_urls = DiagnosticUrls::never;
     }
   } else if (config.is_compiler_group_clang()) {
     // In the "-Xclang -fcolor-diagnostics" form, -Xclang is skipped and the
@@ -1657,7 +1948,7 @@ get_default_pch_file_extension(const Config& config)
 
 tl::expected<ProcessArgsResult, core::Statistic>
 process_args(Context& ctx)
-{
+try {
   ASSERT(!ctx.orig_args.empty());
 
   ArgsInfo& args_info = ctx.args_info;
@@ -1810,6 +2101,26 @@ process_args(Context& ctx)
 
   args_info.orig_output_obj = args_info.output_obj;
   args_info.output_obj = core::make_relative_path(ctx, args_info.output_obj);
+
+  if (state.found_msvc_assembler_listing_opt) {
+    args_info.output_al = state.msvc_assembler_listing_path;
+    const bool output_al_by_source =
+      args_info.output_al.empty()
+      || state.msvc_assembler_listing_path_is_directory;
+    if (output_al_by_source) {
+      args_info.output_al /= args_info.input_file.filename();
+    }
+    const std::string_view extension =
+      state.msvc_assembler_listing_extension.empty()
+        ? std::string_view{".asm"}
+        : std::string_view{state.msvc_assembler_listing_extension};
+    if (output_al_by_source) {
+      args_info.output_al =
+        util::with_extension(args_info.output_al, extension);
+    } else if (!args_info.output_al.has_extension()) {
+      args_info.output_al = util::add_extension(args_info.output_al, extension);
+    }
+  }
 
   if (state.output_sarif_is_directory) {
     args_info.output_sarif /=
@@ -1978,10 +2289,11 @@ process_args(Context& ctx)
     state.add_common_arg(state.explicit_language);
   }
 
-  args_info.strip_diagnostics_colors =
+  const bool colors_enabled =
     state.color_diagnostics != ColorDiagnostics::automatic
-      ? state.color_diagnostics == ColorDiagnostics::never
-      : !color_output_possible();
+      ? state.color_diagnostics == ColorDiagnostics::always
+      : color_output_possible();
+  args_info.strip_diagnostics_colors = !colors_enabled;
 
   // Since output is redirected, compilers will not color their output by
   // default, so force it explicitly.
@@ -1997,6 +2309,26 @@ process_args(Context& ctx)
   } else {
     // Other compilers shouldn't output color, so no need to strip it.
     args_info.strip_diagnostics_colors = false;
+  }
+
+#ifdef _WIN32
+  if (diagnostics_color_arg && colors_enabled && stderr_is_console()) {
+    // Fall back to translating colors to Win32 console operations if the
+    // console doesn't support virtual terminal sequences.
+    args_info.translate_diagnostics_colors =
+      !enable_virtual_terminal_processing();
+  }
+#endif
+
+  // GCC only emits diagnostic URLs to a terminal, so force them like colors
+  // and strip them on output if they can't be displayed.
+  const bool force_diagnostic_urls = config.is_compiler_group_gcc();
+  if (force_diagnostic_urls) {
+    const bool diagnostic_urls_enabled =
+      state.diagnostic_urls != DiagnosticUrls::automatic
+        ? state.diagnostic_urls == DiagnosticUrls::always
+        : diagnostic_urls_possible();
+    args_info.strip_diagnostics_urls = !diagnostic_urls_enabled;
   }
 
   if (args_info.generating_dependencies) {
@@ -2036,6 +2368,19 @@ process_args(Context& ctx)
     }
   }
 
+  if (ctx.config.compiler_type() == CompilerType::msvc) {
+    // Without -reference, MSVC resolves an import to an IFC file in the current
+    // directory. The command line does not say which of those files the
+    // compilation reads, so all of them are hashed.
+    auto module_files = find_module_files(".", ".ifc");
+    if (!module_files) {
+      return tl::unexpected(module_files.error());
+    }
+    for (auto& module_file : *module_files) {
+      args_info.searched_module_files.push_back(std::move(module_file));
+    }
+  }
+
   if (args_info.generating_stackusage) {
     fs::path default_sufile_name =
       util::with_extension(args_info.output_obj, ".su");
@@ -2050,7 +2395,10 @@ process_args(Context& ctx)
 
   if (args_info.generating_ipa_clones) {
     args_info.output_ipa = core::make_relative_path(
-      ctx, util::add_extension(args_info.orig_input_file, ".000i.ipa-clones"));
+      ctx,
+      args_info.output_obj.parent_path()
+        / util::add_extension(args_info.orig_input_file.filename(),
+                              ".000i.ipa-clones"));
   }
 
   if (state.xarch_args.size() > 1) {
@@ -2095,6 +2443,9 @@ process_args(Context& ctx)
   if (diagnostics_color_arg) {
     state.add_compiler_only_arg_no_hash(*diagnostics_color_arg);
   }
+  if (force_diagnostic_urls) {
+    state.add_compiler_only_arg_no_hash("-fdiagnostics-urls=always");
+  }
 
   if (ctx.config.depend_mode() && !args_info.generating_includes) {
     if (ctx.config.compiler_type() == CompilerType::msvc) {
@@ -2121,6 +2472,19 @@ process_args(Context& ctx)
   }
 
   return state.to_result();
+} catch (const std::system_error& e) {
+  LOG("Failed to process compiler arguments: {}", e.what());
+  if (e.code() == std::errc::illegal_byte_sequence) {
+    return tl::unexpected(Statistic::bad_compiler_arguments);
+  }
+#ifdef _WIN32
+  if (e.code()
+      == std::error_code(ERROR_NO_UNICODE_TRANSLATION,
+                         std::system_category())) {
+    return tl::unexpected(Statistic::bad_compiler_arguments);
+  }
+#endif
+  return tl::unexpected(Statistic::internal_error);
 }
 
 bool

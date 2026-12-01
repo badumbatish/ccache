@@ -4,12 +4,15 @@ set(
   test_argprocessing.cpp
   test_ccache.cpp
   test_compiler_clang.cpp
+  test_compiler_headersearch.cpp
   test_compiler_msvc.cpp
   test_compopt.cpp
   test_compression_types.cpp
   test_config.cpp
   test_core_atomicfile.cpp
+  test_core_cacheentry.cpp
   test_core_common.cpp
+  test_core_manifest.cpp
   test_core_statistics.cpp
   test_core_statisticscounters.cpp
   test_core_statslog.cpp
@@ -28,6 +31,7 @@ set(
   test_util_exec.cpp
   test_util_expected.cpp
   test_util_file.cpp
+  test_util_filesystem.cpp
   test_util_lockfile.cpp
   test_util_path.cpp
   test_util_string.cpp
@@ -44,8 +48,12 @@ if(INODE_CACHE_SUPPORTED)
   list(APPEND source_files test_inodecache.cpp)
 endif()
 
+if(NOT WIN32)
+  list(APPEND source_files test_storage_remote_helper.cpp)
+endif()
+
 if(WIN32)
-  list(APPEND source_files test_bsdmkstemp.cpp)
+  list(APPEND source_files test_bsdmkstemp.cpp test_util_error.cpp)
 endif()
 
 file(GLOB headers *.hpp)

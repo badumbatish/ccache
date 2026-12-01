@@ -1,4 +1,4 @@
-// Copyright (C) 2021-2026 Joel Rosdahl and other contributors
+// Copyright (C) 2026 Joel Rosdahl and other contributors
 //
 // See doc/authors.adoc for a complete list of contributors.
 //
@@ -16,23 +16,18 @@
 // this program; if not, write to the Free Software Foundation, Inc., 51
 // Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
 
-#pragma once
+#include <ccache/util/error.hpp>
 
-#include <ccache/storage/remote/remotestorage.hpp>
+#include <doctest/doctest.h>
 
-#include <cxxurl/url.hpp>
+#include <ostream> // https://github.com/doctest/doctest/issues/618
 
-#include <memory>
-#include <vector>
+TEST_SUITE_BEGIN("util");
 
-namespace storage::remote {
-
-class HttpStorage : public RemoteStorage
+TEST_CASE("util::win32_error_message")
 {
-public:
-  std::unique_ptr<Backend> create_backend(
-    const Url& url,
-    const std::vector<Backend::Attribute>& attributes) const override;
-};
+  // No system error code has bit 29 set; it is reserved for applications.
+  CHECK(util::win32_error_message(0x20000000) == "Unknown error: 536870912");
+}
 
-} // namespace storage::remote
+TEST_SUITE_END();

@@ -116,11 +116,20 @@ struct ArgsInfo
   // -flto specified.
   bool using_lto = false;
 
+  // -fmodules specified (Clang).
+  bool using_modules = false;
+
   // Are we generating a pch file (msvc -Yc)?
   bool generating_pch = false;
 
   // Whether to strip color codes from diagnostic messages on output.
   bool strip_diagnostics_colors = false;
+
+  // Whether to translate color codes to Windows console operations on output.
+  bool translate_diagnostics_colors = false;
+
+  // Whether to strip URL escape sequences from diagnostic messages on output.
+  bool strip_diagnostics_urls = false;
 
   // Have we seen --?
   bool seen_double_dash = false;
@@ -163,6 +172,10 @@ struct ArgsInfo
 
   // Files referenced by -fmodule-file=<name>=<path> (explicit C++ modules).
   std::vector<std::filesystem::path> module_files;
+
+  // Files found by searching the directories given by -fprebuilt-module-path=,
+  // and IFC files in the current directory for MSVC.
+  std::vector<std::filesystem::path> searched_module_files;
 
   // Architectures from -arch options.
   std::vector<std::string> arch_args;

@@ -234,6 +234,18 @@ directory to a certain size, use `CCACHE_MAXSIZE=_SIZE_ ccache -c`.
     LRU (least recently used) using the file modification timestamp.
 --
 
+*--trim-log* _PATH_::
+
+    Append a JSON object for each file removed by `--trim-dir` to _PATH_, one
+    object per line. Each object contains `removed_at`, `atime` and `mtime` as
+    UTC timestamps, `size` in bytes and `path`. No log is written with
+    `--dry-run`.
+
+*--trim-marker* _PATH_::
+
+    Speed up repeated `--trim-recompress` runs by skipping files whose
+    modification time is older than the marker file at _PATH_.
+
 *--trim-recompress* _LEVEL_::
 
     Recompress to level _LEVEL_ using the Zstandard algorithm when using
@@ -243,7 +255,8 @@ directory to a certain size, use `CCACHE_MAXSIZE=_SIZE_ ccache -c`.
     _<<Cache compression>>_ for more information. This can potentially take a
     long time since all files in the cache need to be visited. Only files that
     are currently compressed with a different level than _LEVEL_ will be
-    recompressed.
+    recompressed. To avoid revisiting unchanged files on subsequent runs, see
+    `--trim-marker`.
 
 
 === Options for scripting or debugging
@@ -814,6 +827,8 @@ the string `ccache:disable` in a comment in the first 4096 bytes of the file.
     results. *file_clone* has priority over <<config_hard_link,*hard_link*>>.
     The default is false.
 +
+This option is disabled when <<config_remote_storage,*remote_storage*>> is set.
++
 Files stored by cloning cannot be compressed, so the cache size will likely be
 significantly larger if this option is enabled. However, performance may be
 improved depending on the use case.
@@ -828,6 +843,8 @@ systems, ccache will fall back to use plain copying (or hard links if
 
     If true, ccache will attempt to use hard links to store and fetch cached
     object files. The default is false.
++
+This option is disabled when <<config_remote_storage,*remote_storage*>> is set.
 +
 Files stored via hard links cannot be compressed, so the cache size will likely
 be significantly larger if this option is enabled. However, performance may be
@@ -1056,6 +1073,9 @@ temporary files otherwise. You may also want to set <<config_stats,*stats*>> to
     _<<Remote storage backends>>_ for documentation of syntax and available
     backends.
 +
+Setting this option disables <<config_file_clone,*file_clone*>> and
+<<config_hard_link,*hard_link*>> for the local cache as well.
++
 Examples:
 +
 ----
@@ -1094,6 +1114,14 @@ NOTE: In previous ccache versions this option was called *secondary_storage*
 *windows*::
     Windows quoting behavior.
 --
+
+[#config_safe_direct_mode]
+*safe_direct_mode* (*CCACHE_SAFEDIRECT* or *CCACHE_NOSAFEDIRECT*, see _<<Boolean values>>_ above)::
+
+    If true, the direct mode also detects header files that appear in
+    directories searched before the one where an included header was found
+    (see _<<The direct mode>>_). Only GCC and Clang are supported. The default
+    is false.
 
 [#config_safe_dirs]
 *safe_dirs* (*CCACHE_SAFE_DIRS*)::
@@ -1181,9 +1209,11 @@ NOTE: No effect with `--coverage` (it implies `-fprofile-arcs`).
 
 *modules*::
 
-    *Use case*: Clang builds using `-fmodules`. +
+    *Use case*: Clang builds using `-fmodules` or
+    `-fprebuilt-implicit-modules`. +
     *Effect*: Allows caching when C++ modules are used. +
-    *Trade-off*: May not detect changes in module internal state.
+    *Trade-off*: May not detect changes in module internal state, or in
+    implicitly built modules.
 +
 See _<<C++ modules>>_ for details.
 
@@ -1273,6 +1303,9 @@ true to disable local storage. Note that cache statistics counters will still be
 kept in the local cache directory -- remote storage backends only store
 compilation results and manifests.
 
+The `file` and `crsh` schemes are handled by built-in backends. All other
+schemes require a storage helper program.
+
 === Storage helper process
 
 ccache can spawn a long-lived local storage helper process (installed
@@ -1290,8 +1323,8 @@ locations (in priority order):
 3. Next to the ccache executable.
 4. In `$PATH`.
 
-If the program is not found, ccache falls back to one of the builtin backends if
-available, otherwise ccache exits with an error.
+If no helper is running and the helper program cannot be found, the remote
+storage backend is marked as failed.
 
 === Configuration syntax
 
@@ -1437,91 +1470,6 @@ Examples:
 * `+crsh:/path/to/your.sock+` (Unix socket)
 * `+crsh:name-of-your-pipe+` (Windows named pipe)
 
-
-=== HTTP storage backend
-
-WARNING: Built-in support for the HTTP protocol is deprecated and will be
-removed in the next non-bug-fix ccache version. Use a <<Storage helper
-process,remote storage helper>> instead.
-
-URL format: `+http://HOST[:PORT][/PATH]+`
-
-This backend stores data in an HTTP-compatible server. The required HTTP methods
-are `GET`, `PUT` and `DELETE`.
-
-IMPORTANT: ccache will not perform any cleanup of the storage -- that has to be
-done by other means, for instance by running `ccache --trim-dir` periodically.
-
-NOTE: HTTPS is not supported.
-
-TIP: See https://ccache.dev/howto/http-storage.html[How to set up HTTP storage]
-for hints on how to set up an HTTP server for use with ccache.
-
-Examples:
-
-* `+http://localhost+`
-* `+http://someusername:p4ssw0rd@example.com/cache/+`
-* `+http://localhost:8080 @layout=bazel+`
-
-Optional attributes:
-
-* *@bearer-token*: Bearer token used to authorize the HTTP requests.
-* *@keep-alive*: If *true*, keep the HTTP connection to the storage server open
-  to avoid reconnects. The default is *true*.
-* *@layout*: How to map key names to the path part of the URL. Available values:
-+
---
-* *bazel*: Store values in a format compatible with the Bazel HTTP caching
-   protocol. More specifically, the entries will be stored as 64 hex digits
-   under the `/ac/` part of the cache.
-+
-NOTE: You may have to disable verification of action cache values in the server
-for this to work since ccache entries are not valid action result metadata
-values.
-* *flat*: Append the key directly to the path part of the URL (with a leading
-   slash if needed).
-* *subdirs*: Append the first two characters of the key to the URL (with a
-  leading slash if needed), followed by a slash and the rest of the key. This
-  divides the entries into 256 buckets.
---
-+
-The default is *subdirs*.
-* *@header*: Add the key=value pair to the HTTP headers of the request. For
-   example: `+@header=Content-Type=application/octet-stream+` adds
-   "Content-Type: application/octet-stream" to the HTTP headers of the request.
-
-=== Redis storage backend
-
-WARNING: Built-in support for the Redis protocol is deprecated and will be
-removed in the next non-bug-fix ccache version. Use a <<Storage helper
-process,remote storage helper>> instead.
-
-URL formats:
-
-`+redis://[[USERNAME:]PASSWORD@]HOST[:PORT][/DBNUMBER]+` +
-`+redis+unix:SOCKET_PATH[?db=DBNUMBER]+` +
-`+redis+unix://[[USERNAME:]PASSWORD@localhost]SOCKET_PATH[?db=DBNUMBER]+`
-
-This backend stores data in a https://redis.io[Redis] (or Redis-compatible)
-server. There are implementations for both memory-based and disk-based storage.
-*PORT* defaults to *6379* and *DBNUMBER* defaults to *0*.
-
-NOTE: ccache will not perform any cleanup of the Redis storage, but you can
-https://redis.io/topics/lru-cache[configure LRU eviction].
-
-TIP: See https://ccache.dev/howto/redis-storage.html[How to set up Redis
-storage] for hints on setting up a Redis server for use with ccache.
-
-TIP: You can set up a cluster of Redis servers using the `shards` property
-described in _<<Remote storage backends>>_.
-
-Examples:
-
-* `+redis://localhost+`
-* `+redis://p4ssw0rd@cache.example.com:6379/0+`
-* `+redis+unix:/run/redis.sock+`
-* `+redis+unix:///run/redis.sock+`
-* `+redis+unix://p4ssw0rd@localhost/run/redis.sock?db=0+`
 
 == Cache size management
 
@@ -1766,6 +1714,9 @@ The following information is always included in the hash:
 * the current directory (if <<config_hash_dir,*hash_dir*>> is enabled)
 * contents of files specified by
   <<config_extra_files_to_hash,*extra_files_to_hash*>> (if any)
+* the contents of GCC specs files: those given with `-specs`, the implicit
+  `specs` file GCC finds via `-B`, `GCC_EXEC_PREFIX` or `LIBRARY_PATH`, and
+  those in GCC's installation directory
 
 
 === The preprocessor mode
@@ -1811,10 +1762,15 @@ There is a catch with the direct mode: header files that were used by the
 compiler are recorded, but header files that were *not* used, but would have
 been used if they existed, are not. To mitigate this problem, ccache records
 whether directories specified with `-I` and similar exist at the time of
-compilation, which handles most cases. Still, when ccache checks if a result can
-be taken from the cache, it currently can't check with 100% accuracy if the
-existence of a new header file should invalidate the result. In practice, the
-direct mode is safe to use in the absolute majority of cases.
+compilation. For GCC and Clang (but not for MSVC-compatible drivers like
+clang-cl), ccache also asks the preprocessor for its header search directories
+and records, for each include file, where a file with the same name would have
+been found in the directories searched before the one the include file was found
+in, including the directory of the including file. Header names probed with
+`+__has_include+` are treated the same way. A result is only used if none of
+those paths exist. Still, ccache can't check with 100% accuracy if the existence
+of a new header file should invalidate a result. In practice, the direct mode is
+safe to use in the absolute majority of cases.
 
 The direct mode will be disabled if any of the following holds:
 
@@ -1826,6 +1782,9 @@ The direct mode will be disabled if any of the following holds:
    `-Wp,-D<macro[=defn]>` or `-Wp,-U<macro>`
 ** most uses of `-Xpreprocessor`
 * the string `+__TIME__+` is present in the source code
+* `+__has_include+` or `+__has_include_next+` with a macro operand is present in
+  the source code
+* `#embed` or `+__has_embed+` is present in the source code
 
 
 === The depend mode
@@ -2016,11 +1975,38 @@ This is how it works:
   cache.
 * This works because identical `module.modulemap` files should produce
   compatible cached results.
+* With <<config_safe_direct_mode,*safe_direct_mode*>>, ccache also notices a
+  `module.modulemap` or `module.private.modulemap` file appearing in the
+  directory of an included header or one of its parent directories.
 
 NOTE: The preprocessor mode doesn't provide enough information for module
 support <<The depend mode,*depend mode*>>. When using <<The preprocessor
 mode,the preprocessor mode>> Clang does not provide enough information to allow
 hashing of `module.modulemap` files.
+
+
+=== Explicit module files
+
+Regardless of the above, ccache hashes the module files that a compilation
+reads, so that a consumer is recompiled when a module it imports changes. This
+works for the options that tell ccache which files those are:
+
+* `-fmodule-file=`, which gives the path directly.
+* `-fprebuilt-module-path=`, whose directory Clang searches for
+  `<module-name>.pcm`. The command line doesn't say which of those files the
+  compilation reads, so all of them are hashed, names as well as contents. This
+  costs a hit when an unrelated module file in the same directory changes.
+
+`-fprebuilt-implicit-modules` compilations are counted as "`Could not use
+modules`" unless <<config_sloppiness,*sloppiness*>> is set to `modules`. Clang
+looks up implicit modules in a subdirectory layout named by hashes of compiler
+internals, so ccache can't tell which files the compilation reads.
+
+MSVC compilations that build or import modules or header units (options such
+as `/interface`, `/ifcOutput`, `/reference` and `/headerUnit`) are counted as
+"`Unsupported compiler option`".
+Without `/reference`, MSVC resolves an import to an IFC file in the current
+directory, so ccache hashes all `.ifc` files there.
 
 
 == Sharing a local cache

@@ -49,6 +49,7 @@
 #include <ccache/util/temporaryfile.hpp>
 #include <ccache/util/texttable.hpp>
 #include <ccache/util/threadpool.hpp>
+#include <ccache/util/time.hpp>
 #include <ccache/util/umaskscope.hpp>
 #include <ccache/util/xxh3_128.hpp>
 
@@ -150,6 +151,8 @@ Options for remote file-based storage:
                                PATH until it is at most the size specified by
                                --trim-max-size (note: don't use this option to
                                trim the local cache)
+        --trim-log PATH        write log of removed files to PATH
+        --trim-marker PATH     skip --trim-recompress for files older than PATH
         --trim-max-size SIZE   specify the maximum size for --trim-dir (use 0 for
                                no limit); available suffixes: kB, MB, GB, TB
                                (decimal) and KiB, MiB, GiB, TiB (binary);
@@ -200,7 +203,9 @@ read_from_path_or_stdin(const fs::path& path)
     });
   } else {
     return util::read_file<util::Bytes>(path).transform_error(
-      [&](auto error) { return FMT("Failed to read {}: {}", path, error); });
+      [&](const auto& error) {
+        return FMT("Failed to read {}: {}", path, error.message);
+      });
   }
 }
 
@@ -309,17 +314,58 @@ print_compression_statistics(const Config& config,
   PRINT(stdout, "{}", table.render());
 }
 
-static void
-trim_dir(core::DryRun dry_run,
-         const std::string& dir,
-         const uint64_t trim_max_size,
-         const util::SizeUnitPrefixType suffix_type,
-         const bool trim_lru_mtime,
-         std::optional<std::optional<int8_t>> recompress_level,
-         uint32_t threads)
+static std::string
+recompress_level_to_string(const std::optional<int8_t>& level)
 {
+  return level ? std::to_string(static_cast<int>(*level)) : "uncompressed";
+}
+
+struct TrimDirOptions
+{
+  core::DryRun dry_run;
+  std::string dir;
+  std::optional<fs::path> marker_path;
+  std::optional<fs::path> trim_log_path;
+  uint64_t max_size;
+  util::SizeUnitPrefixType suffix_type;
+  bool lru_mtime;
+  std::optional<std::optional<int8_t>> recompress_level;
+  uint32_t threads;
+};
+
+static void
+trim_dir(const TrimDirOptions& options)
+{
+  const auto dry_run = options.dry_run;
+  const auto& dir = options.dir;
+  const auto& trim_marker_path = options.marker_path;
+  const auto& trim_log_path = options.trim_log_path;
+  const auto trim_max_size = options.max_size;
+  const auto suffix_type = options.suffix_type;
+  const auto trim_lru_mtime = options.lru_mtime;
+  const auto& recompress_level = options.recompress_level;
+  const auto threads = options.threads;
+
   ASSERT(dry_run == DryRun::no
          || recompress_level == std::nullopt); // Verified by caller
+
+  // Note: run_start_time is captured before traversal and used as the new
+  // marker mtime (any file written concurrently with this run will have a newer
+  // mtime and be picked up by the next run).
+  util::TimePoint recompress_cutoff;
+  util::TimePoint run_start_time;
+  if (recompress_level && trim_marker_path) {
+    run_start_time = util::now();
+    DirEntry marker_entry(*trim_marker_path);
+    if (marker_entry) {
+      const auto content = util::read_file<std::string>(*trim_marker_path);
+      const auto previous_level =
+        content ? util::strip_whitespace(*content) : std::string_view();
+      if (previous_level == recompress_level_to_string(*recompress_level)) {
+        recompress_cutoff = marker_entry.mtime();
+      }
+    }
+  }
 
   std::vector<DirEntry> files;
   uint64_t initial_size = 0;
@@ -331,6 +377,12 @@ trim_dir(core::DryRun dry_run,
       }
       if (!de) {
         // Probably some race, ignore.
+        return;
+      }
+      // Don't recompress or evict the marker file.
+      if (trim_marker_path
+          && de.path().filename() == trim_marker_path->filename()
+          && fs::equivalent(de.path(), *trim_marker_path)) {
         return;
       }
       initial_size += de.size_on_disk();
@@ -354,7 +406,12 @@ trim_dir(core::DryRun dry_run,
     core::FileRecompressor recompressor;
 
     std::atomic<uint64_t> incompressible_size = 0;
+    size_t skipped_files = 0;
     for (auto& file : files) {
+      if (file.mtime() < recompress_cutoff) {
+        ++skipped_files;
+        continue;
+      }
       thread_pool.enqueue_detach([&] {
         try {
           auto new_stat = recompressor.recompress(
@@ -377,17 +434,37 @@ trim_dir(core::DryRun dry_run,
 
     thread_pool.shut_down();
     recompression_diff = recompressor.new_size() - recompressor.old_size();
-    PRINT(stdout,
-          "Recompressed {} to {} ({})\n",
-          util::format_human_readable_size(
-            incompressible_size + recompressor.old_size(), suffix_type),
-          util::format_human_readable_size(
-            incompressible_size + recompressor.new_size(), suffix_type),
-          util::format_human_readable_diff(recompression_diff, suffix_type));
+    if (skipped_files == files.size()) {
+      PRINT(stdout, "No new cache entries to recompress\n");
+    } else {
+      PRINT(stdout,
+            "Recompressed {} to {} ({})\n",
+            util::format_human_readable_size(
+              incompressible_size + recompressor.old_size(), suffix_type),
+            util::format_human_readable_size(
+              incompressible_size + recompressor.new_size(), suffix_type),
+            util::format_human_readable_diff(recompression_diff, suffix_type));
+    }
+    if (trim_marker_path) {
+      util::throw_on_error<core::Error>(util::write_file(
+        *trim_marker_path,
+        FMT("{}\n", recompress_level_to_string(*recompress_level))));
+      util::set_timestamps(*trim_marker_path, run_start_time);
+    }
   }
 
   uint64_t size_after_recompression = initial_size + recompression_diff;
   uint64_t final_size = size_after_recompression;
+
+  util::FileStream trim_log;
+  if (trim_log_path && dry_run == DryRun::no) {
+    trim_log.open(*trim_log_path, "a");
+    if (!trim_log) {
+      throw Fatal(FMT("failed to open {} for appending: {}",
+                      *trim_log_path,
+                      strerror(errno)));
+    }
+  }
 
   size_t removed_files = 0;
   if (trim_max_size > 0) {
@@ -398,6 +475,17 @@ trim_dir(core::DryRun dry_run,
       if (dry_run == DryRun::yes || util::remove(file.path())) {
         ++removed_files;
         final_size -= file.size_on_disk();
+        if (trim_log) {
+          PRINT(
+            *trim_log,
+            "{{\"removed_at\":\"{}Z\",\"atime\":\"{}Z\",\"mtime\":\"{}Z\","
+            "\"size\":{},\"path\":{}}}\n",
+            util::format_iso8601_timestamp(util::now(), util::TimeZone::utc),
+            util::format_iso8601_timestamp(file.atime(), util::TimeZone::utc),
+            util::format_iso8601_timestamp(file.mtime(), util::TimeZone::utc),
+            file.size(),
+            util::format_json_string(util::pstr(file.path()).str()));
+        }
       }
     }
   }
@@ -459,6 +547,8 @@ enum : uint8_t {
   STOP_STORAGE_HELPERS,
   THREADS,
   TRIM_DIR,
+  TRIM_LOG,
+  TRIM_MARKER,
   TRIM_MAX_SIZE,
   TRIM_METHOD,
   TRIM_RECOMPRESS,
@@ -501,6 +591,8 @@ const option long_options[] = {
   {"stop-storage-helpers",    NO_ARGUMENT, nullptr, STOP_STORAGE_HELPERS},
   {"threads",                 REQUIRED,    nullptr, THREADS             },
   {"trim-dir",                REQUIRED,    nullptr, TRIM_DIR            },
+  {"trim-log",                REQUIRED,    nullptr, TRIM_LOG            },
+  {"trim-marker",             REQUIRED,    nullptr, TRIM_MARKER         },
   {"trim-max-size",           REQUIRED,    nullptr, TRIM_MAX_SIZE       },
   {"trim-method",             REQUIRED,    nullptr, TRIM_METHOD         },
   {"trim-recompress",         REQUIRED,    nullptr, TRIM_RECOMPRESS     },
@@ -525,6 +617,8 @@ process_main_options(int argc, const char* const* argv)
   bool trim_lru_mtime = false;
   std::optional<std::optional<int8_t>> trim_recompress;
   core::DryRun dry_run = DryRun::no;
+  std::optional<fs::path> trim_log;
+  std::optional<fs::path> trim_marker;
 
   std::optional<std::string> evict_namespace;
   std::optional<uint64_t> evict_max_age;
@@ -564,6 +658,14 @@ process_main_options(int argc, const char* const* argv)
       threads =
         static_cast<uint32_t>(util::value_or_throw<Error>(util::parse_unsigned(
           arg, 1, std::numeric_limits<uint32_t>::max(), "threads")));
+      break;
+
+    case TRIM_LOG:
+      trim_log = arg;
+      break;
+
+    case TRIM_MARKER:
+      trim_marker = arg;
       break;
 
     case TRIM_MAX_SIZE: {
@@ -613,6 +715,8 @@ process_main_options(int argc, const char* const* argv)
     case DRY_RUN:
     case FORMAT:
     case THREADS:
+    case TRIM_LOG:
+    case TRIM_MARKER:
     case TRIM_MAX_SIZE:
     case TRIM_METHOD:
     case TRIM_RECOMPRESS:
@@ -851,13 +955,15 @@ process_main_options(int argc, const char* const* argv)
       if (!trim_max_size) {
         throw Error("please specify --trim-max-size when using --trim-dir");
       }
-      trim_dir(dry_run,
-               arg,
-               *trim_max_size,
-               *trim_suffix_type,
-               trim_lru_mtime,
-               trim_recompress,
-               threads);
+      trim_dir({.dry_run = dry_run,
+                .dir = arg,
+                .marker_path = trim_marker,
+                .trim_log_path = trim_log,
+                .max_size = *trim_max_size,
+                .suffix_type = *trim_suffix_type,
+                .lru_mtime = trim_lru_mtime,
+                .recompress_level = trim_recompress,
+                .threads = threads});
       break;
 
     case 'V': // --version

@@ -62,11 +62,21 @@ Args::from_response_file(const std::string& filename, ResponseFileFormat format)
 
   const auto argtext = util::read_file<std::string>(filename);
   if (!argtext) {
-    LOG("Failed to read response file {}: {}", filename, argtext.error());
+    LOG(
+      "Failed to read response file {}: {}", filename, argtext.error().message);
     return std::nullopt;
   }
 
   return parse_response_file_content(*argtext, format);
+}
+
+std::string
+Args::format_response_file_content(const char* const* argv,
+                                   ResponseFileFormat format)
+{
+  ASSERT(format != ResponseFileFormat::auto_guess);
+  return format_argv_as_win32_command_string(
+    argv, format == ResponseFileFormat::posix);
 }
 
 Args

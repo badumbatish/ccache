@@ -107,7 +107,9 @@ inline Bytes::Bytes(size_t size) noexcept
 inline Bytes::Bytes(const void* data, size_t size) noexcept
 {
   resize(size);
-  std::memcpy(m_data.get(), data, size);
+  if (size > 0) {
+    std::memcpy(m_data.get(), data, size);
+  }
 }
 
 inline Bytes::Bytes(const void* first, const void* last) noexcept
@@ -246,7 +248,7 @@ Bytes::insert(const void* pos, const void* first, const void* last) noexcept
 inline void
 Bytes::insert(const void* pos, std::span<const uint8_t> data) noexcept
 {
-  return insert(pos, &*data.begin(), data.size());
+  return insert(pos, data.data(), data.size());
 }
 
 inline void

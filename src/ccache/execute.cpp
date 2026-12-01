@@ -39,6 +39,7 @@
 #include <ccache/util/temporaryfile.hpp>
 #include <ccache/util/wincompat.hpp>
 
+#include <optional>
 #include <vector>
 
 #ifndef _WIN32
@@ -71,37 +72,13 @@
 namespace fs = util::filesystem;
 
 #ifdef _WIN32
-static int win32execute(const char* const* argv,
-                        int doreturn,
-                        int fd_stdout,
-                        int fd_stderr,
-                        const std::string& temp_dir);
 
-int
-execute(Context& ctx,
-        const char* const* argv,
-        util::Fd&& fd_out,
-        util::Fd&& fd_err)
-{
-  return win32execute(argv,
-                      1,
-                      fd_out.release(),
-                      fd_err.release(),
-                      util::pstr(ctx.config.temporary_dir()));
-}
-
-void
-execute_noreturn(const char* const* argv, const fs::path& temp_dir)
-{
-  win32execute(argv, 0, -1, -1, util::pstr(temp_dir).c_str());
-}
-
-int
+static std::optional<int>
 win32execute(const char* const* argv,
-             int doreturn,
              int fd_stdout,
              int fd_stderr,
-             const std::string& temp_dir)
+             const fs::path& temp_dir,
+             util::Args::ResponseFileFormat response_file_format)
 {
   LOG("Executing {}", util::format_argv_for_logging(argv));
 
@@ -116,7 +93,7 @@ win32execute(const char* const* argv,
       LOG("Failed to IsProcessInJob: {} ({})",
           util::win32_error_message(error),
           error);
-      return 0;
+      return std::nullopt;
     }
     if (is_process_in_job) {
       JOBOBJECT_EXTENDED_LIMIT_INFORMATION jobInfo = {};
@@ -131,7 +108,7 @@ win32execute(const char* const* argv,
         LOG("Failed to QueryInformationJobObject: {} ({})",
             util::win32_error_message(error),
             error);
-        return 0;
+        return std::nullopt;
       }
 
       const auto& limit_flags = jobInfo.BasicLimitInformation.LimitFlags;
@@ -154,7 +131,7 @@ win32execute(const char* const* argv,
       LOG("Failed to CreateJobObject: {} ({})",
           util::win32_error_message(error),
           error);
-      return -1;
+      return std::nullopt;
     }
 
     {
@@ -171,7 +148,7 @@ win32execute(const char* const* argv,
         LOG("Failed to JobObjectExtendedLimitInformation: {} ({})",
             util::win32_error_message(error),
             error);
-        return -1;
+        return std::nullopt;
       }
     }
   }
@@ -190,7 +167,7 @@ win32execute(const char* const* argv,
     si.dwFlags = STARTF_USESTDHANDLES;
     if (si.hStdOutput == INVALID_HANDLE_VALUE
         || si.hStdError == INVALID_HANDLE_VALUE) {
-      return -1;
+      return std::nullopt;
     }
   } else {
     // Redirect subprocess stdout, stderr into current process.
@@ -200,7 +177,7 @@ win32execute(const char* const* argv,
     si.dwFlags = STARTF_USESTDHANDLES;
     if (si.hStdOutput == INVALID_HANDLE_VALUE
         || si.hStdError == INVALID_HANDLE_VALUE) {
-      return -1;
+      return std::nullopt;
     }
   }
 
@@ -214,12 +191,13 @@ win32execute(const char* const* argv,
     auto tmp_file = util::value_or_throw<core::Fatal>(
       util::TemporaryFile::create(FMT("{}/cmd_args", temp_dir)));
     LOG("Arguments from {}", tmp_file.path);
-    commandline = util::format_argv_as_win32_command_string(argv + 1, true);
+    commandline =
+      util::Args::format_response_file_content(argv + 1, response_file_format);
     if (auto r = util::write_fd(
           *tmp_file.fd, commandline.data(), commandline.length());
         !r) {
       LOG("Failed to write {}: {}", tmp_file.path, r.error());
-      return -1;
+      return std::nullopt;
     }
     commandline = FMT(R"("{}" "@{}")", argv[0], tmp_file.path);
     tmp_file_path = tmp_file.path;
@@ -243,7 +221,7 @@ win32execute(const char* const* argv,
     DWORD error = GetLastError();
     LOG(
       "CreateProcess failed: {} ({})", util::win32_error_message(error), error);
-    return -1;
+    return std::nullopt;
   }
   if (job) {
     BOOL assign_success = AssignProcessToJobObject(job, pi.hProcess);
@@ -255,7 +233,7 @@ win32execute(const char* const* argv,
           argv[0],
           util::win32_error_message(error),
           error);
-      return -1;
+      return std::nullopt;
     }
     ResumeThread(pi.hThread);
   }
@@ -266,10 +244,32 @@ win32execute(const char* const* argv,
   CloseHandle(pi.hProcess);
   CloseHandle(pi.hThread);
   CloseHandle(job);
-  if (!doreturn) {
-    exit(exitcode);
-  }
   return exitcode;
+}
+
+void
+execute_noreturn(const char* const* argv,
+                 const fs::path& temp_dir,
+                 util::Args::ResponseFileFormat response_file_format)
+{
+  auto exit_code = win32execute(argv, -1, -1, temp_dir, response_file_format);
+  if (exit_code) {
+    exit(*exit_code);
+  }
+}
+
+int
+execute(Context& ctx,
+        const char* const* argv,
+        util::Fd&& fd_out,
+        util::Fd&& fd_err)
+{
+  return win32execute(argv,
+                      fd_out.release(),
+                      fd_err.release(),
+                      ctx.config.temporary_dir(),
+                      ctx.config.response_file_format())
+    .value_or(-1);
 }
 
 #else
@@ -307,20 +307,20 @@ execute(Context& ctx,
 
   posix_spawnattr_t attr;
   CHECK_LIB_CALL(posix_spawnattr_init, &attr);
-  CHECK_LIB_CALL(posix_spawnattr_setflags,
-                 &attr,
-                 POSIX_SPAWN_SETSIGDEF | POSIX_SPAWN_SETSIGMASK);
 
-  sigset_t sigmask;
-  CHECK_LIB_CALL(sigemptyset, &sigmask);
-  CHECK_LIB_CALL(posix_spawnattr_setsigmask, &attr, &sigmask);
+  if (SignalHandler::is_active()) {
+    CHECK_LIB_CALL(posix_spawnattr_setflags,
+                   &attr,
+                   POSIX_SPAWN_SETSIGDEF | POSIX_SPAWN_SETSIGMASK);
 
-  sigset_t sigdefault;
-  CHECK_LIB_CALL(sigemptyset, &sigdefault);
-  for (int signum : SignalHandler::get_handled_signals()) {
-    CHECK_LIB_CALL(sigaddset, &sigdefault, signum);
+    sigset_t sigmask;
+    CHECK_LIB_CALL(sigprocmask, SIG_BLOCK, nullptr, &sigmask);
+    CHECK_LIB_CALL(posix_spawnattr_setsigmask, &attr, &sigmask);
+
+    CHECK_LIB_CALL(posix_spawnattr_setsigdefault,
+                   &attr,
+                   &SignalHandler::get_signals_to_reset());
   }
-  CHECK_LIB_CALL(posix_spawnattr_setsigdefault, &attr, &sigdefault);
 
   int result;
   {
@@ -362,7 +362,9 @@ execute(Context& ctx,
 }
 
 void
-execute_noreturn(const char* const* argv, const fs::path& /*temp_dir*/)
+execute_noreturn(const char* const* argv,
+                 const fs::path& /*temp_dir*/,
+                 util::Args::ResponseFileFormat /*response_file_format*/)
 {
   LOG("Executing {}", util::format_argv_for_logging(argv));
 
@@ -388,7 +390,9 @@ find_non_ccache_executable(const Context& ctx,
     return {};
   }
 
-  auto check = [](const fs::path& path) { return !is_ccache_executable(path); };
+  auto check = [](const fs::path& path) {
+    return !looks_like_ccache_executable(path);
+  };
   return find_executable_in_path(name, path_list, exclude_path, check).string();
 }
 
@@ -434,6 +438,8 @@ find_executable_in_path(std::string_view name,
       if (candidate_exists) {
         auto real_candidate = fs::canonical(candidate);
         if (real_candidate && *real_candidate != real_exclude_path
+            && (real_exclude_path.empty()
+                || !fs::equivalent(*real_candidate, real_exclude_path))
             && (!extra_check || extra_check(*real_candidate))) {
           return candidate;
         }

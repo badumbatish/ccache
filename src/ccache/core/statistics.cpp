@@ -108,10 +108,10 @@ const StatisticsField k_statistics_fields[] = {
   // failed.
   FIELD(compiler_check_failed, "Compiler check failed", FLAG_ERROR),
 
-  // One of the files expected to be produced by the compiler was missing after
-  // compilation.
+  // One of the files expected to be produced by the compiler was missing or
+  // modified after compilation.
   FIELD(compiler_produced_no_output,
-        "Compiler output file missing",
+        "Compiler output file missing or modified",
         FLAG_UNCACHEABLE),
 
   // The compiler's output file (typically an object file) was empty after
@@ -153,6 +153,9 @@ const StatisticsField k_statistics_fields[] = {
 
   // Unexpected failure, e.g. due to problems reading/writing the cache.
   FIELD(internal_error, "Internal error", FLAG_ERROR),
+
+  // A local cache entry could not be read or written.
+  FIELD(local_storage_error, nullptr),
 
   // A cacheable call resulted in a hit when attempting to look up a result from
   // local storage.
@@ -449,19 +452,23 @@ Statistics::format_human_readable(const Config& config,
     add_ratio_row(table, "  Preprocessed:", p_hits, p_hits + p_misses);
   }
 
-  const char* size_unit =
-    config.size_unit_prefix_type() == util::SizeUnitPrefixType::binary ? "GiB"
-                                                                       : "GB";
+  const uint64_t local_size = S(cache_size_kibibyte) * 1024;
+  const bool binary_prefix =
+    config.size_unit_prefix_type() == util::SizeUnitPrefixType::binary;
+  const uint64_t size_base = binary_prefix ? 1024 : 1000;
+  const bool use_megabytes =
+    config.max_size() != 0
+    && config.max_size() < size_base * size_base * size_base;
+  const char* size_unit = use_megabytes ? (binary_prefix ? "MiB" : "MB")
+                                        : (binary_prefix ? "GiB" : "GB");
   const uint64_t size_divider =
-    config.size_unit_prefix_type() == util::SizeUnitPrefixType::binary
-      ? 1024 * 1024 * 1024
-      : 1000 * 1000 * 1000;
+    size_base * size_base * (use_megabytes ? 1 : size_base);
   const uint64_t local_hits = S(local_storage_hit);
   const uint64_t local_misses = S(local_storage_miss);
   const uint64_t local_reads =
     S(local_storage_read_hit) + S(local_storage_read_miss);
   const uint64_t local_writes = S(local_storage_write);
-  const uint64_t local_size = S(cache_size_kibibyte) * 1024;
+  const uint64_t local_errors = S(local_storage_error);
   const uint64_t cleanups = S(cleanups_performed);
   const uint64_t remote_hits = S(remote_storage_hit);
   const uint64_t remote_misses = S(remote_storage_miss);
@@ -471,7 +478,8 @@ Statistics::format_human_readable(const Config& config,
   const uint64_t remote_errors = S(remote_storage_error);
   const uint64_t remote_timeouts = S(remote_storage_timeout);
 
-  if (!from_log || verbosity > 0 || (local_hits + local_misses) > 0) {
+  if (!from_log || verbosity > 0
+      || local_hits + local_misses + local_errors > 0) {
     table.add_heading("Local storage:");
   }
   if (!from_log) {
@@ -511,6 +519,9 @@ Statistics::format_human_readable(const Config& config,
   if (verbosity > 0) {
     table.add_row({"  Reads:", local_reads});
     table.add_row({"  Writes:", local_writes});
+  }
+  if (local_errors > 0) {
+    table.add_row({"  Errors:", local_errors});
   }
 
   if (verbosity > 1

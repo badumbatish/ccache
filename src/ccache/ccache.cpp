@@ -22,6 +22,7 @@
 #include <ccache/argprocessing.hpp>
 #include <ccache/argsinfo.hpp>
 #include <ccache/compiler/clang.hpp>
+#include <ccache/compiler/headersearch.hpp>
 #include <ccache/compiler/msvc.hpp>
 #include <ccache/compopt.hpp>
 #include <ccache/context.hpp>
@@ -72,6 +73,7 @@
 
 #include <fcntl.h>
 
+#include <algorithm>
 #include <optional>
 #include <string_view>
 
@@ -79,14 +81,15 @@
 #  include <unistd.h>
 #endif
 
-#include <algorithm>
 #include <cerrno>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <exception>
 #include <initializer_list>
+#include <memory>
 #include <span>
 #include <tuple>
 #include <unordered_map>
@@ -274,7 +277,8 @@ follow_symlinks(const fs::path& path)
   // Follow symlinks to the real compiler to learn its name. We're not using
   // util::real_path in order to save some unnecessary stat calls.
   fs::path p = path;
-  while (true) {
+  // Stop after 40 hops to terminate symlink cycles (Linux's limit is 40).
+  for (int i = 0; i < 40; ++i) {
     auto symlink_target = fs::read_symlink(p);
     if (!symlink_target) {
       // Not a symlink.
@@ -286,10 +290,18 @@ follow_symlinks(const fs::path& path)
       p = p.parent_path() / *symlink_target;
     }
   }
-  if (p != path) {
-    LOG("Followed symlinks from {} to {} when guessing compiler type", path, p);
-  }
   return p;
+}
+
+static bool
+resolves_to_ccache_executable(const fs::path& path)
+{
+  const auto target = fs::canonical(path);
+  if (target && looks_like_ccache_executable(*target)) {
+    return true;
+  }
+  const fs::path own_path = util::get_executable_path();
+  return !own_path.empty() && fs::equivalent(path, own_path);
 }
 
 static fs::path
@@ -358,7 +370,13 @@ guess_compiler(const fs::path& path)
   return type;
 #else
   if (type == CompilerType::other) {
-    return do_guess_compiler(probe_generic_compiler(follow_symlinks(path)));
+    const fs::path real_path = follow_symlinks(path);
+    if (real_path != path) {
+      LOG("Followed symlinks from {} to {} when guessing compiler type",
+          path,
+          real_path);
+    }
+    return do_guess_compiler(probe_generic_compiler(real_path));
   } else {
     return type;
   }
@@ -366,7 +384,8 @@ guess_compiler(const fs::path& path)
 }
 
 // This function hashes an include file and stores the path and hash in
-// ctx.included_files. If the include file is a PCH, cpp_hash is also updated.
+// ctx.included_files. If the include file is a PCH, or if a PCH is being
+// generated, cpp_hash is also updated.
 [[nodiscard]] tl::expected<void, Failure>
 remember_include_file(Context& ctx,
                       const fs::path& path,
@@ -428,12 +447,13 @@ remember_include_file(Context& ctx,
   }
 
   if (!ctx.ignore_header_paths.empty()) {
-    // Canonicalize path for comparison; Clang uses ./header.h.
-    const std::string& canonical_path_str =
-      path_str.str().starts_with("./") ? path_str.str().substr(2) : path_str;
+    // Canonicalize path for comparison; Clang uses ./header.h, or .\header.h on
+    // Windows.
+    const fs::path canonical_path =
+      *path.begin() == "." ? path.lexically_relative(".") : path;
     for (const auto& ignore_header_path : ctx.ignore_header_paths) {
       if (file_path_matches_dir_prefix_or_file(ignore_header_path,
-                                               canonical_path_str)) {
+                                               canonical_path)) {
         return {};
       }
     }
@@ -442,10 +462,11 @@ remember_include_file(Context& ctx,
   // Let's hash the include file content.
   Hash::Digest file_digest;
 
-  const bool is_pch = is_precompiled_header(path);
+  const bool is_pch =
+    is_precompiled_header(path) && !ctx.args_info.generating_pch;
 
   fs::path path2(path);
-  if (is_pch && !ctx.args_info.generating_pch) {
+  if (is_pch) {
     if (ctx.args_info.included_pch_file.empty()) {
       LOG("Detected use of precompiled header: {}", path);
     }
@@ -470,7 +491,7 @@ remember_include_file(Context& ctx,
     cpp_hash.hash(util::format_base16(file_digest));
   }
 
-  if (ctx.config.direct_mode()) {
+  if (ctx.config.direct_mode() || ctx.args_info.generating_pch) {
     if (!is_pch) { // else: the file has already been hashed.
       auto ret = hash_source_code_file(ctx, path2);
       if (!ret) {
@@ -482,6 +503,10 @@ remember_include_file(Context& ctx,
     if (depend_mode_hash) {
       depend_mode_hash->hash_delimiter("include");
       depend_mode_hash->hash(util::format_base16(file_digest));
+    } else if (ctx.args_info.generating_pch) {
+      // The preprocessed output lacks the #define lines kept in the PCH.
+      cpp_hash.hash_delimiter("include");
+      cpp_hash.hash(util::format_base16(file_digest));
     }
   }
 
@@ -530,6 +555,17 @@ is_on_preprocessor_directive_line(std::string_view data, size_t pos)
   return data[line_start] == '#';
 }
 
+// Return whether only horizontal whitespace precedes `q` on its line.
+static bool
+is_indented_line_start(const char* begin, const char* q)
+{
+  while (q > begin
+         && (q[-1] == ' ' || q[-1] == '\t' || q[-1] == '\f' || q[-1] == '\v')) {
+    --q;
+  }
+  return q == begin || q[-1] == '\n';
+}
+
 static bool
 contains_incbin_directive(std::string_view data)
 {
@@ -548,6 +584,7 @@ do_process_preprocessed_data(Context& ctx, Hash& hash, util::Bytes&& data)
   ASSERT(!data.empty());
 
   std::unordered_map<std::string, fs::path> relative_inc_path_cache;
+  fs::path current_file;
 
   // Bytes between p and q are pending to be hashed.
   char* q = reinterpret_cast<char*>(data.data());
@@ -582,17 +619,25 @@ do_process_preprocessed_data(Context& ctx, Hash& hash, util::Bytes&& data)
     //   #line N "file"
     //   #line N
     //
+    // MSVC, indented like the #include directive it comes from:
+    //
+    //   #line N "file"
+    //
     // Note that there may be other lines starting with '#' left after
     // preprocessing as well, for instance "#    pragma".
+    const bool pch_pragma =
+      q[0] == '#' && starts_with(&q[1], pragma_gcc_pch_preprocess);
     if (q[0] == '#'
         // GCC:
         && ((q[1] == ' ' && q[2] >= '0' && q[2] <= '9')
             // GCC precompiled header:
-            || starts_with(&q[1], pragma_gcc_pch_preprocess)
+            || pch_pragma
             // HP/AIX:
             || (q[1] == 'l' && q[2] == 'i' && q[3] == 'n' && q[4] == 'e'
                 && q[5] == ' '))
-        && (q == begin || q[-1] == '\n')) {
+        && (q[1] == 'l' && ctx.config.is_compiler_group_msvc()
+              ? is_indented_line_start(begin, q)
+              : q == begin || q[-1] == '\n')) {
       // Workarounds for preprocessor linemarker bugs in GCC version 6.
       if (q[2] == '3') {
         if (starts_with(q, hash_31_command_line_newline)) {
@@ -640,10 +685,13 @@ do_process_preprocessed_data(Context& ctx, Hash& hash, util::Bytes&& data)
         continue;
       }
       // Look for preprocessor flags, after the "filename".
+      bool entering_file = false;
       bool system = false;
       const char* r = q + 1;
       while (r < end && *r != '\n') {
-        if (*r == '3') { // System header.
+        if (*r == '1') { // Start of a new file.
+          entering_file = true;
+        } else if (*r == '3') { // System header.
           system = true;
         }
         r++;
@@ -679,6 +727,26 @@ do_process_preprocessed_data(Context& ctx, Hash& hash, util::Bytes&& data)
       }
 
       TRY(remember_include_file(ctx, inc_path, hash, system, nullptr));
+
+      // Remember which directory the file was included from since that is
+      // searched first for #include "...". Files given with -include are
+      // entered from <command-line> (GCC) or <built-in> (Clang) and are looked
+      // up in the working directory first.
+      if (entering_file && !current_file.empty()) {
+        fs::path includer_dir = util::pstr(current_file).str().starts_with('<')
+                                  ? fs::path()
+                                  : current_file.parent_path();
+        if (includer_dir.empty()) {
+          includer_dir = ".";
+        }
+        auto& dirs = ctx.includer_dirs[util::pstr(inc_path).str()];
+        if (std::ranges::find(dirs, includer_dir) == dirs.end()) {
+          dirs.push_back(includer_dir);
+        }
+      }
+      if (!pch_pragma) {
+        current_file = inc_path;
+      }
       p = q; // Everything of interest between p and q has been hashed now.
     } else if (strncmp(q, "___________", 10) == 0
                && (q == begin || q[-1] == '\n')) {
@@ -704,7 +772,7 @@ do_process_preprocessed_data(Context& ctx, Hash& hash, util::Bytes&& data)
   // hash_source_code_file, so we only need to search here if direct mode is
   // disabled.
   if (!ctx.config.direct_mode()
-      // note: not using is_compiler_group_msvc() since clang-cl knows .incbin
+      // note: not using is_compiler_group_msvc() since clang-cl knows incbin
       && ctx.config.compiler_type() != CompilerType::msvc
       && contains_incbin_directive(util::to_string_view(data))) {
     if (!ctx.config.sloppiness().contains(core::Sloppy::incbin)) {
@@ -756,10 +824,142 @@ process_preprocessed_file(Context& ctx, Hash& hash, const fs::path& path)
 {
   auto data = util::read_file<util::Bytes>(path);
   if (!data) {
-    LOG("Failed to read {}: {}", path, data.error());
+    LOG("Failed to read {}: {}", path, data.error().message);
     return tl::unexpected(Statistic::internal_error);
   }
   return process_preprocessed_data(ctx, hash, std::move(*data));
+}
+
+static compiler::PathKind
+path_kind(const fs::path& path)
+{
+  DirEntry entry(path);
+  return !entry.exists()        ? compiler::PathKind::missing
+         : entry.is_directory() ? compiler::PathKind::directory
+                                : compiler::PathKind::file;
+}
+
+// Make shadow paths relative like include file paths and drop those under
+// ignore_headers_in_manifest.
+static std::vector<std::string>
+shadow_paths_for_manifest(const Context& ctx,
+                          const std::vector<fs::path>& paths)
+{
+  std::vector<std::string> shadow_paths;
+  for (const auto& path : paths) {
+    const fs::path relative_path = core::make_relative_path(ctx, path);
+    const bool ignored = std::ranges::any_of(
+      ctx.ignore_header_paths, [&](const fs::path& ignore_header_path) {
+        return file_path_matches_dir_prefix_or_file(ignore_header_path,
+                                                    relative_path);
+      });
+    if (!ignored) {
+      shadow_paths.push_back(util::pstr(relative_path).str());
+    }
+  }
+  return shadow_paths;
+}
+
+// Clang with -fmodules reads module maps found next to or above included
+// headers, so one appearing there must invalidate the result. -fmodules is only
+// cached in depend mode, where there is no preprocessor report to derive
+// shadow paths from, so this is the only check made for it.
+static std::vector<std::string>
+get_module_map_shadow_paths(const Context& ctx)
+{
+  std::vector<fs::path> included_files;
+  included_files.reserve(ctx.included_files.size());
+  for (const auto& [path, digest] : ctx.included_files) {
+    included_files.emplace_back(path);
+  }
+  auto shadow_paths =
+    shadow_paths_for_manifest(ctx,
+                              compiler::find_module_map_shadow_paths(
+                                included_files, ctx.actual_cwd, path_kind));
+  LOG("Found {} module map shadow paths", shadow_paths.size());
+  return shadow_paths;
+}
+
+// Return GCC's installation directory as reported by -print-search-dirs, or
+// std::nullopt if the compiler doesn't report one. The directory doesn't
+// depend on any option, so only the compiler is passed: a query must never
+// carry the input file since a GCC-like wrapper that doesn't recognize the
+// query option would treat the command as an ordinary compilation.
+//
+// A failed query is not an error: a compiler treated as GCC that rejects the
+// option is either not GCC underneath (a GCC-like compiler forced with
+// compiler_type=gcc) and so has no installation specs files, or a wrapper
+// hiding GCC's installation, in which case the files can't be found any more
+// than they could before ccache tracked them at all.
+static std::optional<fs::path>
+find_gcc_installation_dir(const util::Args& args)
+{
+  const util::Args query = {args[0], "-print-search-dirs"};
+  auto output = util::exec_to_string(query);
+  if (!output) {
+    LOG("Failed to query installation directory: {}", output.error());
+    return std::nullopt;
+  }
+  for (const auto line : util::split_into_views(*output, "\n")) {
+    if (line.starts_with("install: ")) {
+      // The directory is reported with a trailing separator, which would make
+      // parent_path() return the directory itself.
+      std::string dir(util::strip_whitespace(line.substr(9)));
+      while (dir.size() > 1 && (dir.back() == '/' || dir.back() == '\\')) {
+        dir.pop_back();
+      }
+      return fs::path(dir);
+    }
+  }
+  return std::nullopt;
+}
+
+// Return the specs files GCC reads from its installation, with nothing on the
+// command line or in the environment pointing there. The installation
+// directory reported by -print-search-dirs is <exec prefix>/<target>/<version>
+// and GCC reads "specs" both there and in <exec prefix>/<target>. The second
+// file is read from the built-in exec prefix even when GCC_EXEC_PREFIX
+// replaces the prefix in the reported directory, so it's only derived when the
+// variable is unset.
+static std::vector<fs::path>
+installation_specs_files(const fs::path& install_dir)
+{
+  std::vector<fs::path> paths = {install_dir / "specs"};
+  if (!getenv("GCC_EXEC_PREFIX") && install_dir.has_parent_path()) {
+    paths.push_back(install_dir.parent_path() / "specs");
+  }
+  return paths;
+}
+
+// Finding the installation directory costs a compiler invocation, so it's
+// done here on a cache miss, and the specs files are then tracked like
+// include files: an existing file is hashed into the result key and recorded
+// in the manifest, a missing one becomes a shadow path so that its appearance
+// invalidates the result.
+static tl::expected<void, Failure>
+track_installation_specs_files(Context& ctx, Hash& hash, Hash* depend_mode_hash)
+{
+  if (ctx.config.compiler_type() != CompilerType::gcc) {
+    return {};
+  }
+  const auto install_dir = find_gcc_installation_dir(ctx.orig_args);
+  if (!install_dir) {
+    LOG("No installation directory to track specs files in");
+    return {};
+  }
+  for (const fs::path& path : installation_specs_files(*install_dir)) {
+    const fs::path specs_path = core::make_relative_path(ctx, path);
+    if (DirEntry(specs_path).is_regular_file()) {
+      LOG("Tracking installation specs file {}", specs_path);
+      hash.hash_delimiter("installation specs");
+      TRY(
+        remember_include_file(ctx, specs_path, hash, false, depend_mode_hash));
+    } else if (ctx.config.direct_mode()) {
+      LOG("Tracking absent installation specs file {}", specs_path);
+      ctx.shadow_paths.push_back(util::pstr(specs_path).str());
+    }
+  }
+  return {};
 }
 
 // Extract the used includes from the dependency file. Note that we cannot
@@ -776,7 +976,7 @@ result_key_from_depfile(Context& ctx, Hash& hash)
   if (!file_content) {
     LOG("Failed to read dependency file {}: {}",
         ctx.args_info.output_dep,
-        file_content.error());
+        file_content.error().message);
     return tl::unexpected(Statistic::bad_input_file);
   }
 
@@ -802,6 +1002,13 @@ result_key_from_depfile(Context& ctx, Hash& hash)
   if (debug_included) {
     print_included_files(ctx, stdout);
   }
+
+  if (ctx.config.direct_mode() && ctx.config.safe_direct_mode()
+      && ctx.args_info.using_modules) {
+    ctx.shadow_paths = get_module_map_shadow_paths(ctx);
+  }
+
+  TRY(track_installation_specs_files(ctx, hash, &hash));
 
   return hash.digest();
 }
@@ -866,13 +1073,17 @@ result_key_from_includes(Context& ctx, Hash& hash, std::string_view stdout_data)
 }
 
 // Execute the compiler/preprocessor, with logic to retry without requesting
-// colored diagnostics messages if that fails.
+// colored diagnostics messages or diagnostic URLs if that fails.
 static tl::expected<DoExecuteResult, Failure>
 do_execute(Context& ctx, util::Args& args, const bool capture_stdout = true)
 {
   if (ctx.diagnostics_color_failed) {
     DEBUG_ASSERT(ctx.config.is_compiler_group_gcc());
     args.erase_last("-fdiagnostics-color");
+  }
+  if (ctx.diagnostics_urls_failed) {
+    DEBUG_ASSERT(ctx.config.is_compiler_group_gcc());
+    args.erase_last("-fdiagnostics-urls=always");
   }
 
   auto tmp_stdout = get_tmp_fd(ctx, "stdout", capture_stdout);
@@ -886,10 +1097,20 @@ do_execute(Context& ctx, util::Args& args, const bool capture_stdout = true)
                      std::move(tmp_stdout.fd),
                      std::move(tmp_stderr.fd));
   }
-  if (status != 0 && !ctx.diagnostics_color_failed
-      && ctx.config.is_compiler_group_gcc()) {
+  if (status != 0 && ctx.config.is_compiler_group_gcc()) {
     const auto errors = util::read_file<std::string>(tmp_stderr.path);
-    if (errors && errors->find("fdiagnostics-color") != std::string::npos) {
+    // Check -fdiagnostics-urls first since GCC versions older than 10 reject
+    // it with a "did you mean '-fdiagnostics-color=always'?" hint, which would
+    // otherwise be mistaken for -fdiagnostics-color being unsupported.
+    if (errors && !ctx.diagnostics_urls_failed
+        && errors->find("fdiagnostics-urls") != std::string::npos) {
+      LOG("-fdiagnostics-urls is unsupported; trying again without it");
+
+      ctx.diagnostics_urls_failed = true;
+      return do_execute(ctx, args, capture_stdout);
+    }
+    if (errors && !ctx.diagnostics_color_failed
+        && errors->find("fdiagnostics-color") != std::string::npos) {
       // GCC versions older than 4.9 don't understand -fdiagnostics-color, and
       // non-GCC compilers misclassified as GCC-like might not do it
       // either. We assume that if the error message contains
@@ -911,7 +1132,7 @@ do_execute(Context& ctx, util::Args& args, const bool capture_stdout = true)
     if (!stdout_data_result) {
       LOG("Failed to read {} (cleanup in progress?): {}",
           tmp_stdout.path,
-          stdout_data_result.error());
+          stdout_data_result.error().message);
       return tl::unexpected(Statistic::missing_cache_file);
     }
     stdout_data = *stdout_data_result;
@@ -921,7 +1142,7 @@ do_execute(Context& ctx, util::Args& args, const bool capture_stdout = true)
   if (!stderr_data_result) {
     LOG("Failed to read {} (cleanup in progress?): {}",
         tmp_stderr.path,
-        stderr_data_result.error());
+        stderr_data_result.error().message);
     return tl::unexpected(Statistic::missing_cache_file);
   }
 
@@ -946,6 +1167,57 @@ read_manifest(Context& ctx, std::span<const uint8_t> cache_entry_data)
   }
 }
 
+// Return the paths that must stay absent for the result to remain valid (see
+// compiler::find_shadow_paths), made relative like the include file paths.
+static std::vector<std::string>
+get_shadow_paths(Context& ctx)
+{
+  std::vector<std::string> shadow_paths;
+  if (!ctx.header_search_paths) {
+    // No report from the preprocessor (safe direct mode disabled, unsupported
+    // compiler or depend mode), so nothing can be checked.
+    return shadow_paths;
+  }
+
+  std::vector<compiler::IncludedFile> included_files;
+  included_files.reserve(ctx.included_files.size());
+  for (const auto& [path, digest] : ctx.included_files) {
+    const auto it = ctx.includer_dirs.find(path);
+    included_files.push_back(
+      {path,
+       it == ctx.includer_dirs.end() ? std::vector<fs::path>{} : it->second});
+  }
+
+  const auto result = compiler::find_shadow_paths(
+    *ctx.header_search_paths,
+    ctx.actual_cwd,
+    included_files,
+    ctx.has_include_probes,
+    ctx.config.is_compiler_group_gcc(),
+    path_kind,
+    [](const fs::path& p) { return fs::canonical(p).value_or(p); });
+
+  // A file found by a __has_include probe is tracked like an include file so
+  // that its disappearance or modification is noticed. If it can't be tracked
+  // (e.g. not a regular file), the result can't be validated in direct mode.
+  Hash unused_hash;
+  for (const auto& path : result.probed_files) {
+    if (!remember_include_file(ctx,
+                               core::make_relative_path(ctx, path),
+                               unused_hash,
+                               false,
+                               nullptr)) {
+      LOG("Disabling direct mode since probed file {} can't be tracked", path);
+      ctx.config.set_direct_mode(false);
+      return {};
+    }
+  }
+
+  shadow_paths = shadow_paths_for_manifest(ctx, result.paths);
+  LOG("Found {} shadow paths", shadow_paths.size());
+  return shadow_paths;
+}
+
 static void
 update_manifest(Context& ctx,
                 const Hash::Digest& manifest_key,
@@ -967,8 +1239,23 @@ update_manifest(Context& ctx,
     (ctx.config.sloppiness().contains(core::Sloppy::file_stat_matches))
     || ctx.args_info.output_is_precompiled_header;
 
+  // The shadow paths were computed right after preprocessing; anything that
+  // exists now appeared during the compilation.
+  for (const auto& path : ctx.shadow_paths) {
+    if (DirEntry(path).exists()) {
+      LOG(
+        "Not adding result key to manifest since {} appeared during"
+        " compilation",
+        path);
+      return;
+    }
+  }
+
   const bool added = ctx.manifest.add_result(
-    result_key, ctx.included_files, [&](const std::string& path) {
+    result_key,
+    ctx.included_files,
+    ctx.shadow_paths,
+    [&](const std::string& path) {
       DirEntry de(path, DirEntry::LogOnError::yes);
       bool cache_time =
         save_timestamp
@@ -1028,7 +1315,9 @@ find_coverage_file(const Context& ctx)
   return {true, found_file, found_file == mangled_form};
 }
 
-[[nodiscard]] static bool
+// Returns whether the result was handed to storage, or a failure for missing
+// or changed compiler output.
+[[nodiscard]] static tl::expected<bool, Failure>
 write_result(Context& ctx,
              const Hash::Digest& result_key,
              const util::Bytes& stdout_data,
@@ -1048,7 +1337,7 @@ write_result(Context& ctx,
       && !serializer.add_file(core::result::FileType::object,
                               ctx.args_info.output_obj)) {
     LOG("Object file {} missing", ctx.args_info.output_obj);
-    return false;
+    return tl::unexpected(Statistic::compiler_produced_no_output);
   }
   if (ctx.args_info.generating_pch
       && !serializer.add_file(core::result::FileType::included_pch_file,
@@ -1059,20 +1348,20 @@ write_result(Context& ctx,
       && !serializer.add_file(core::result::FileType::dependency,
                               ctx.args_info.output_dep)) {
     LOG("Dependency file {} missing", ctx.args_info.output_dep);
-    return false;
+    return tl::unexpected(Statistic::compiler_produced_no_output);
   }
   if (ctx.args_info.generating_coverage) {
     const auto coverage_file = find_coverage_file(ctx);
     if (!coverage_file.found) {
       LOG("Coverage file not found");
-      return false;
+      return tl::unexpected(Statistic::compiler_produced_no_output);
     }
     if (!serializer.add_file(coverage_file.mangled
                                ? core::result::FileType::coverage_mangled
                                : core::result::FileType::coverage_unmangled,
                              coverage_file.path)) {
       LOG("Coverage file {} missing", coverage_file.path);
-      return false;
+      return tl::unexpected(Statistic::compiler_produced_no_output);
     }
   }
 
@@ -1082,13 +1371,13 @@ write_result(Context& ctx,
         && !serializer.add_file(core::result::FileType::stackusage,
                                 ctx.args_info.output_su)) {
       LOG("Stack usage file {} missing", ctx.args_info.output_su);
-      return false;
+      return tl::unexpected(Statistic::compiler_produced_no_output);
     }
     if (ctx.args_info.generating_callgraphinfo
         && !serializer.add_file(core::result::FileType::callgraph_info,
                                 ctx.args_info.output_ci)) {
       LOG("Callgraph info file {} missing", ctx.args_info.output_ci);
-      return false;
+      return tl::unexpected(Statistic::compiler_produced_no_output);
     }
   }
 
@@ -1096,19 +1385,19 @@ write_result(Context& ctx,
       && !serializer.add_file(core::result::FileType::ipa_clones,
                               ctx.args_info.output_ipa)) {
     LOG("IPA clones file {} missing", ctx.args_info.output_ipa);
-    return false;
+    return tl::unexpected(Statistic::compiler_produced_no_output);
   }
   if (!ctx.args_info.output_dia.empty()
       && !serializer.add_file(core::result::FileType::diagnostic,
                               ctx.args_info.output_dia)) {
     LOG("Diagnostics file {} missing", ctx.args_info.output_dia);
-    return false;
+    return tl::unexpected(Statistic::compiler_produced_no_output);
   }
   if (!ctx.args_info.output_sd.empty()
       && !serializer.add_file(core::result::FileType::source_dependencies,
                               ctx.args_info.output_sd)) {
     LOG("Source dependencies file {} missing", ctx.args_info.output_sd);
-    return false;
+    return tl::unexpected(Statistic::compiler_produced_no_output);
   }
   if (ctx.args_info.seen_split_dwarf
       // Only store .dwo file if it was created by the compiler (GCC and Clang
@@ -1117,28 +1406,51 @@ write_result(Context& ctx,
       && !serializer.add_file(core::result::FileType::dwarf_object,
                               ctx.args_info.output_dwo)) {
     LOG("Split dwarf file {} missing", ctx.args_info.output_dwo);
-    return false;
+    return tl::unexpected(Statistic::compiler_produced_no_output);
   }
   if (!ctx.args_info.output_al.empty()
       && !serializer.add_file(core::result::FileType::assembler_listing,
                               ctx.args_info.output_al)) {
     LOG("Assembler listing file {} missing", ctx.args_info.output_al);
-    return false;
+    return tl::unexpected(Statistic::compiler_produced_no_output);
   }
   if (!ctx.args_info.output_sarif.empty()
       && !serializer.add_file(core::result::FileType::sarif,
                               ctx.args_info.output_sarif)) {
     LOG("Sarif file {} missing", ctx.args_info.output_sarif);
-    return false;
+    return tl::unexpected(Statistic::compiler_produced_no_output);
   }
 
   core::CacheEntry::Header header(ctx.config, core::CacheEntryType::result);
-  const auto cache_entry_data = core::CacheEntry::serialize(header, serializer);
+  util::Bytes cache_entry_data;
+  try {
+    cache_entry_data = core::CacheEntry::serialize(header, serializer);
+  } catch (const core::result::Serializer::OutputFileChanged& e) {
+    LOG("Not storing the result: {}", e.what());
+    Failure failure(Statistic::compiler_produced_no_output);
+    failure.set_exit_code(EXIT_SUCCESS);
+    return tl::unexpected(failure);
+  } catch (const core::Error& e) {
+    LOG("Not storing the result: {}", e.what());
+    ctx.storage.local.increment_statistic(Statistic::internal_error);
+    return false;
+  }
 
   if (!ctx.config.remote_only()) {
     const auto& raw_files = serializer.get_raw_files();
     if (!raw_files.empty()) {
-      ctx.storage.local.put_raw_files(result_key, raw_files);
+      try {
+        ctx.storage.local.put_raw_files(result_key, raw_files);
+      } catch (const core::Error& e) {
+        // Like other failures to write to the cache, this must not fail the
+        // compilation, so just don't store the result.
+        LOG("Not storing the result: {}", e.what());
+        ctx.storage.local.increment_statistic(Statistic::local_storage_error);
+        return false;
+      } catch (const core::Fatal&) {
+        ctx.storage.local.increment_statistic(Statistic::local_storage_error);
+        throw;
+      }
     }
   }
 
@@ -1261,8 +1573,9 @@ source_file_is_too_new(const Context& ctx, const fs::path& path)
   return false;
 }
 
-// Run the real compiler and put the result in cache. Returns the result key.
-static tl::expected<Hash::Digest, Failure>
+// Run the real compiler and put the result in cache. Returns the result key
+// if the result was handed to storage.
+static tl::expected<std::optional<Hash::Digest>, Failure>
 to_cache(Context& ctx,
          util::Args& args,
          std::optional<Hash::Digest> result_key,
@@ -1392,12 +1705,12 @@ to_cache(Context& ctx,
     }
   }
 
-  if (!write_result(
-        ctx, *result_key, result->stdout_data, result->stderr_data)) {
-    return tl::unexpected(Statistic::compiler_produced_no_output);
+  const auto write_status =
+    write_result(ctx, *result_key, result->stdout_data, result->stderr_data);
+  if (!write_status && !write_status.error().exit_code()) {
+    return tl::unexpected(write_status.error());
   }
 
-  // Everything OK.
   core::send_to_console(
     ctx, util::to_string_view(result->stderr_data), STDERR_FILENO);
   // Send stdout after stderr, it makes the output clearer with MSVC.
@@ -1407,7 +1720,10 @@ to_cache(Context& ctx,
       ctx, std::move(result->stdout_data))),
     STDOUT_FILENO);
 
-  return *result_key;
+  if (!write_status) {
+    return tl::unexpected(write_status.error());
+  }
+  return *write_status ? result_key : std::nullopt;
 }
 
 // Process a CUDA preprocessed chunk for a specific architecture
@@ -1438,13 +1754,12 @@ get_clang_cu_enable_verbose_mode(const util::Args& args)
 // Find the result key by running the compiler in preprocessor mode and
 // hashing the result.
 static tl::expected<Hash::Digest, Failure>
-get_result_key_from_cpp(Context& ctx, util::Args& args, Hash& hash)
+get_result_key_from_cpp(Context& ctx, const util::Args& args, Hash& hash)
 {
   util::Bytes cpp_stderr_data;
 
-  // When Clang runs in verbose mode, it outputs command details to stdout,
-  // which can corrupt the output of precompiled CUDA files. Therefore, caching
-  // is disabled in this scenario. (Is there a better approach to handle this?)
+  // In verbose mode, hash the full Clang CUDA preprocessor output because
+  // verbose text can interfere with splitting it into host and device chunks.
   const bool is_clang_cu = (ctx.config.is_compiler_group_clang()
                             && !ctx.config.is_compiler_group_msvc())
                            && (ctx.args_info.actual_language == "cu"
@@ -1456,14 +1771,14 @@ get_result_key_from_cpp(Context& ctx, util::Args& args, Hash& hash)
     hash.hash_delimiter("cpp");
     TRY(process_preprocessed_file(ctx, hash, ctx.args_info.input_file));
   } else {
-    const size_t orig_args_size = args.size();
+    util::Args cpp_args = args;
 
     if (ctx.config.keep_comments_cpp()) {
-      args.push_back("-C");
+      cpp_args.push_back("-C");
     }
 
     if (ctx.config.is_compiler_group_msvc() && ctx.config.msvc_utf8()) {
-      args.push_back("-utf-8"); // Avoid garbling filenames in output
+      cpp_args.push_back("-utf-8"); // Avoid garbling filenames in output
     }
 
     // Preprocess, intentionally including line markers so that we can pick up
@@ -1472,15 +1787,24 @@ get_result_key_from_cpp(Context& ctx, util::Args& args, Hash& hash)
     // In the future we could potentially use -EP for MSVC if we set up
     // extraction of direct mode headers via /showIncludes, similar to how it's
     // done for the depend mode.
-    args.push_back("-E");
+    cpp_args.push_back("-E");
 
-    args.push_back(
+    // In safe direct mode, let GCC and Clang report the header search
+    // directories on stderr. The report is parsed and removed from the stderr
+    // data below so that it doesn't affect the result key.
+    const bool report_header_search_paths =
+      ctx.config.direct_mode() && ctx.config.safe_direct_mode()
+      && ctx.config.is_compiler_group_safe_direct_compatible();
+    if (report_header_search_paths) {
+      cpp_args.push_back("-Wp,-v");
+    }
+
+    cpp_args.push_back(
       FMT("{}{}", ctx.args_info.input_file_prefix, ctx.args_info.input_file));
 
-    add_prefix(ctx, args, ctx.config.prefix_command_cpp());
+    add_prefix(ctx, cpp_args, ctx.config.prefix_command_cpp());
     LOG("Running preprocessor");
-    auto result = do_execute(ctx, args);
-    args.pop_back(args.size() - orig_args_size);
+    auto result = do_execute(ctx, cpp_args);
 
     if (!result) {
       return tl::unexpected(result.error());
@@ -1490,6 +1814,33 @@ get_result_key_from_cpp(Context& ctx, util::Args& args, Hash& hash)
     }
 
     cpp_stderr_data = std::move(result->stderr_data);
+    if (report_header_search_paths) {
+      auto output = compiler::parse_header_search_output(
+        util::to_string_view(cpp_stderr_data));
+      cpp_stderr_data = std::string_view(output.remaining_stderr);
+      if (output.paths) {
+        LOG(
+          "Preprocessor reported {} quote, {} angle and {} nonexistent"
+          " header search directories",
+          output.paths->quote_dirs.size(),
+          output.paths->angle_dirs.size(),
+          output.paths->nonexistent_dirs.size());
+        if (ctx.header_search_paths) {
+          // Several preprocessor runs (one per -arch); use the union.
+          auto append = [](auto& dst, auto& src) {
+            dst.insert(dst.end(), src.begin(), src.end());
+          };
+          append(ctx.header_search_paths->quote_dirs, output.paths->quote_dirs);
+          append(ctx.header_search_paths->angle_dirs, output.paths->angle_dirs);
+          append(ctx.header_search_paths->nonexistent_dirs,
+                 output.paths->nonexistent_dirs);
+        } else {
+          ctx.header_search_paths = std::move(output.paths);
+        }
+      } else {
+        LOG("Preprocessor did not report header search directories");
+      }
+    }
 
     if (ctx.config.is_compiler_group_msvc() && ctx.config.msvc_utf8()) {
       // Check that usage of -utf-8 didn't garble the preprocessor output.
@@ -1514,6 +1865,12 @@ get_result_key_from_cpp(Context& ctx, util::Args& args, Hash& hash)
       TRY(process_preprocessed_data(ctx, hash, std::move(result->stdout_data)));
     }
   }
+
+  if (ctx.config.direct_mode()) {
+    ctx.shadow_paths = get_shadow_paths(ctx);
+  }
+
+  TRY(track_installation_specs_files(ctx, hash, nullptr));
 
   hash.hash_delimiter("cppstderr");
   hash.hash(util::to_string_view(cpp_stderr_data));
@@ -1680,6 +2037,62 @@ find_xcode_compiler(const fs::path& compiler_name)
 }
 #endif
 
+// Return the compiler followed by the -B options from `args`, in both the
+// "-Bdir" and "-B dir" forms. Those are the only options that affect where GCC
+// looks for files; GCC_EXEC_PREFIX and LIBRARY_PATH are inherited from the
+// environment.
+static util::Args
+compiler_with_prefix_options(const util::Args& args)
+{
+  util::Args result = {args[0]};
+  bool expect_prefix_dir = false; // Previous argument was a bare -B.
+  for (size_t i = 1; i < args.size(); ++i) {
+    if (expect_prefix_dir) {
+      result.push_back(args[i]);
+      expect_prefix_dir = false;
+    } else if (args[i].starts_with("-B")) {
+      result.push_back(args[i]);
+      expect_prefix_dir = args[i] == "-B";
+    }
+  }
+  return result;
+}
+
+// Ask GCC where it finds `name` (e.g. a specs file). The -B options from
+// `args` are passed so that the lookup matches the real compilation, but
+// nothing else: a GCC-like wrapper that doesn't recognize the query option
+// would treat a command carrying the input file as an ordinary compilation.
+// Returns std::nullopt if the file isn't found, in which case -print-file-name
+// echoes the name unchanged.
+static tl::expected<std::optional<fs::path>, Failure>
+find_compiler_file(const util::Args& args, std::string_view name)
+{
+  util::Args query = compiler_with_prefix_options(args);
+  query.push_back(FMT("-print-file-name={}", name));
+  auto output = util::exec_to_string(query);
+  if (!output) {
+    LOG("Failed to query location of {}: {}", name, output.error());
+    return tl::unexpected(Statistic::internal_error);
+  }
+  const std::string path(util::strip_whitespace(*output));
+  if (path == name) {
+    return std::nullopt;
+  }
+  return fs::path(path);
+}
+
+static tl::expected<void, Failure>
+hash_specs_file(Hash& hash, const fs::path& path)
+{
+  LOG("Hashing specs file {}", path);
+  hash.hash_delimiter("specs");
+  if (auto r = hash.hash_file(path); !r) {
+    LOG("Failed to hash specs file {}: {}", path, r.error());
+    return tl::unexpected(Statistic::bad_compiler_arguments);
+  }
+  return {};
+}
+
 // update a hash with information common for the direct and preprocessor modes.
 static tl::expected<void, Failure>
 hash_common_info(const Context& ctx, const util::Args& args, Hash& hash)
@@ -1766,6 +2179,32 @@ hash_common_info(const Context& ctx, const util::Args& args, Hash& hash)
         hash.hash(value);
       }
     }
+  }
+
+  // Also hash the triple that clang-cl and icx embed in precompiled headers
+  // since the variables above are unset when the compiler finds Visual Studio
+  // on its own and don't change when cl.exe is updated in place.
+  if ((ctx.config.compiler_type() == CompilerType::clang_cl
+       || ctx.config.compiler_type() == CompilerType::icx_cl
+       || ctx.config.compiler_type() == CompilerType::icx)
+      && ctx.args_info.generating_pch) {
+    util::Args probe_args = ctx.orig_args;
+    probe_args[0] = compiler_path.string();
+    probe_args.insert(1, {"-###"}); // insert before any "--" terminator
+
+    const auto output = util::exec_to_string(probe_args);
+    if (!output) {
+      LOG("Failure running {} -###: {}", compiler_path, output.error());
+      return tl::unexpected(Statistic::compiler_check_failed);
+    }
+    const std::string_view triple = find_clang_cc1_triple(*output);
+    if (triple.empty()) {
+      LOG("No target triple in {} -### output", compiler_path);
+      return tl::unexpected(Statistic::compiler_check_failed);
+    }
+    LOG("Target triple: {}", triple);
+    hash.hash_delimiter("target triple");
+    hash.hash(triple);
   }
 #endif
 
@@ -1900,6 +2339,18 @@ hash_common_info(const Context& ctx, const util::Args& args, Hash& hash)
     }
   }
 
+  // Hash the module files found via -fprebuilt-module-path=. An import
+  // resolves to <module-name>.pcm, so the file names are hashed as well as the
+  // contents.
+  for (const auto& module_file : ctx.args_info.searched_module_files) {
+    LOG("Hashing searched module file {}", module_file);
+    hash.hash_delimiter("searchedmodulefile");
+    hash.hash(module_file.filename());
+    if (!hash_binary_file(ctx, hash, module_file)) {
+      return tl::unexpected(Statistic::bad_input_file);
+    }
+  }
+
   if (!(ctx.args_info.build_session_file.empty())) {
     // When using -fbuild-session-file, the actual mtime needs to be added to
     // the hash to prevent false positive cache hits if the mtime of the file
@@ -1920,12 +2371,36 @@ hash_common_info(const Context& ctx, const util::Args& args, Hash& hash)
     }
   }
 
-  // Possibly hash GCC_COLORS (for color diagnostics).
+  // Possibly hash environment variables affecting GCC diagnostics.
   if (ctx.config.is_compiler_group_gcc()) {
     const char* gcc_colors = getenv("GCC_COLORS");
     if (gcc_colors) {
       hash.hash_delimiter("gcccolors");
       hash.hash(gcc_colors);
+    }
+    for (const char* name : {"GCC_URLS", "TERM_URLS"}) {
+      const char* value = getenv(name);
+      if (value) {
+        hash.hash_delimiter(name);
+        hash.hash(value);
+      }
+    }
+  }
+
+  // GCC reads a file named "specs" from the first -B, GCC_EXEC_PREFIX or
+  // LIBRARY_PATH directory (or the installation directory) that has one. It
+  // can change options for the preprocessor and the compiler proper, so its
+  // content must be part of the hash. The compiler is only asked when one of
+  // those directories is given since the query costs a compiler invocation and
+  // the installation directory rarely changes.
+  const bool has_prefix_option = std::ranges::any_of(
+    args, [](const std::string& arg) { return arg.starts_with("-B"); });
+  if (ctx.config.compiler_type() == CompilerType::gcc
+      && (has_prefix_option || getenv("GCC_EXEC_PREFIX")
+          || getenv("LIBRARY_PATH"))) {
+    TRY_ASSIGN(const auto specs_path, find_compiler_file(args, "specs"));
+    if (specs_path) {
+      TRY(hash_specs_file(hash, *specs_path));
     }
   }
 
@@ -2246,19 +2721,10 @@ hash_argument(const Context& ctx,
       return {};
     }
 
-    auto output = util::exec_to_string(
-      {ctx.orig_args[0], FMT("-print-file-name={}", *specs)});
-    if (!output) {
-      LOG("Failed to query specs location: {}", output.error());
-      return tl::unexpected(Statistic::internal_error);
-    }
-    auto path = util::strip_whitespace(*output);
-    LOG("Hashing specs file {}", path);
-    hash.hash_delimiter("specs");
-    if (auto r = hash.hash_file(path); !r) {
-      LOG("Failed to hash specs file {}: {}", path, r.error());
-      return tl::unexpected(Statistic::bad_compiler_arguments);
-    }
+    // GCC reads the file relative to the current directory if it isn't found
+    // in any of its search directories.
+    TRY_ASSIGN(const auto found_path, find_compiler_file(args, *specs));
+    TRY(hash_specs_file(hash, found_path.value_or(fs::path(*specs))));
     return {};
   }
 
@@ -2422,12 +2888,15 @@ hash_profile_data_file(const Context& ctx, Hash& hash)
     util::pstr(util::with_extension(ctx.args_info.output_obj, ""));
   std::string hashified_cwd = util::pstr(ctx.apparent_cwd);
   std::replace(hashified_cwd.begin(), hashified_cwd.end(), '/', '#');
+  std::string hashified_base_name = base_name;
+  std::replace(
+    hashified_base_name.begin(), hashified_base_name.end(), '/', '#');
 
   std::vector<fs::path> paths_to_try{
     // -fprofile-use[=dir]/-fbranch-probabilities (GCC <9)
     profile_path / FMT("{}.gcda", base_name),
     // -fprofile-use[=dir]/-fbranch-probabilities (GCC >=9)
-    profile_path / FMT("{}#{}.gcda", hashified_cwd, base_name),
+    profile_path / FMT("{}#{}.gcda", hashified_cwd, hashified_base_name),
     // -fprofile(-instr|-sample)-use=file (Clang), -fauto-profile=file (GCC >=5)
     profile_path,
     // -fprofile(-instr|-sample)-use=dir (Clang)
@@ -2599,6 +3068,17 @@ calculate_result_and_manifest_key(Context& ctx,
     }
   }
 
+  if (ctx.args_info.generating_pch) {
+    // The source file may define macros kept in the PCH. The manifest key
+    // already includes it, but the delimiter changes that key so that older
+    // versions' manifests, which may restore a stale PCH, are not used.
+    hash.hash_delimiter("pch source");
+    if (!direct_mode
+        && !hash_binary_file(ctx, hash, ctx.args_info.input_file)) {
+      return tl::unexpected(Statistic::bad_input_file);
+    }
+  }
+
   std::optional<Hash::Digest> result_key;
   std::optional<Hash::Digest> manifest_key;
 
@@ -2714,7 +3194,7 @@ from_cache(Context& ctx, FromCacheCallMode mode, const Hash::Digest& result_key)
 void
 find_compiler(Context& ctx,
               const FindExecutableFunction& find_executable_function,
-              bool masquerading_as_compiler)
+              bool invoked_as_masquerade)
 {
   // Support user override of the compiler.
   const std::string compiler =
@@ -2722,11 +3202,10 @@ find_compiler(Context& ctx,
       ? ctx.config.compiler()
       // In case ccache is masquerading as the compiler, use only base_name so
       // the real compiler can be determined.
-      : (masquerading_as_compiler
-           ? fs::path(ctx.orig_args[0]).filename().string()
-           : ctx.orig_args[0]);
+      : (invoked_as_masquerade ? fs::path(ctx.orig_args[0]).filename().string()
+                               : ctx.orig_args[0]);
 
-  const std::string resolved_compiler =
+  std::string resolved_compiler =
     util::is_full_path(compiler)
       ? compiler
       : find_executable_function(ctx, compiler, ctx.orig_args[0]);
@@ -2735,7 +3214,33 @@ find_compiler(Context& ctx,
     throw core::Fatal(FMT("Could not find compiler \"{}\" in PATH", compiler));
   }
 
-  if (is_ccache_executable(resolved_compiler)) {
+#ifndef _WIN32
+  // A compiler given as a full path may be a masquerading ccache (e.g.
+  // /usr/lib64/ccache/g++): find the real compiler behind the masquerade name.
+  if (ctx.config.compiler().empty() && !invoked_as_masquerade
+      && !looks_like_ccache_executable(resolved_compiler)
+      && resolves_to_ccache_executable(resolved_compiler)) {
+    const std::string compiler_name =
+      fs::path(resolved_compiler).filename().string();
+    LOG(
+      "Compiler \"{}\" is a ccache masquerade; looking for the real compiler"
+      " \"{}\" in PATH",
+      resolved_compiler,
+      compiler_name);
+    const std::string real_compiler =
+      find_executable_function(ctx, compiler_name, resolved_compiler);
+    if (real_compiler.empty()) {
+      throw core::Fatal(
+        FMT("Could not find compiler \"{}\" in PATH behind ccache masquerade "
+            "\"{}\"",
+            compiler_name,
+            resolved_compiler));
+    }
+    resolved_compiler = real_compiler;
+  }
+#endif
+
+  if (looks_like_ccache_executable(resolved_compiler)) {
     throw core::Fatal("Recursive invocation of ccache");
   }
 
@@ -2743,7 +3248,7 @@ find_compiler(Context& ctx,
 }
 
 static void
-initialize(Context& ctx, const char* const* argv, bool masquerading_as_compiler)
+initialize(Context& ctx, const char* const* argv, bool invoked_as_masquerade)
 {
   if (util::logging::enabled()) {
     util::logging::BulkLogger logger;
@@ -2775,7 +3280,7 @@ initialize(Context& ctx, const char* const* argv, bool masquerading_as_compiler)
     }
   }
 
-  find_compiler(ctx, &find_non_ccache_executable, masquerading_as_compiler);
+  find_compiler(ctx, &find_non_ccache_executable, invoked_as_masquerade);
 
   // Guess compiler after logging the config value in order to be able to
   // display "compiler_type = auto" before overwriting the value with the
@@ -2791,7 +3296,12 @@ initialize(Context& ctx, const char* const* argv, bool masquerading_as_compiler)
 
 static int cache_compilation(int argc, const char* const* argv);
 
-static tl::expected<core::StatisticsCounters, Failure>
+struct CompilationSuccess
+{
+  Statistic statistic;
+};
+
+static tl::expected<CompilationSuccess, Failure>
 do_cache_compilation(Context& ctx);
 
 static void
@@ -2859,8 +3369,8 @@ split_argv(int argc, const char* const* argv)
   ArgvParts argv_parts;
   int i = 0;
   while (i < argc && !std::strchr(argv[i], '=')
-         && is_ccache_executable(argv[i])) {
-    argv_parts.masquerading_as_compiler = false;
+         && looks_like_ccache_executable(argv[i])) {
+    argv_parts.invoked_as_masquerade = false;
     ++i;
   }
   while (i < argc && std::strchr(argv[i], '=')) {
@@ -2881,6 +3391,7 @@ cache_compilation(int argc, const char* const* argv)
   util::Args saved_orig_args;
   std::optional<uint32_t> original_umask;
   fs::path saved_temp_dir;
+  auto saved_response_file_format = util::Args::ResponseFileFormat::auto_guess;
 
   auto argv_parts = split_argv(argc, argv);
   if (argv_parts.compiler_and_args.empty()) {
@@ -2905,14 +3416,18 @@ cache_compilation(int argc, const char* const* argv)
     Context ctx(ccache_exe_dir);
     ctx.initialize(std::move(argv_parts.compiler_and_args),
                    argv_parts.config_settings);
-    SignalHandler signal_handler(ctx);
+    // The signal handler stores its address globally, so allocate it on the
+    // heap to avoid warnings from static code analyzers that don't understand
+    // the object lifetime properly.
+    auto signal_handler = std::make_unique<SignalHandler>(ctx);
     DEFER(finalize_at_exit(ctx));
 
-    initialize(ctx, argv, argv_parts.masquerading_as_compiler);
+    initialize(ctx, argv, argv_parts.invoked_as_masquerade);
 
     const auto result = do_cache_compilation(ctx);
-    ctx.storage.local.increment_statistics(result ? *result
-                                                  : result.error().counters());
+    ctx.storage.local.increment_statistics(
+      result ? core::StatisticsCounters(result->statistic)
+             : result.error().counters());
     const auto& counters = ctx.storage.local.get_statistics_updates();
 
     if (counters.get(Statistic::cache_miss) > 0) {
@@ -2947,6 +3462,7 @@ cache_compilation(int argc, const char* const* argv)
       LOG("Failed; falling back to running the real compiler");
 
       saved_temp_dir = ctx.config.temporary_dir();
+      saved_response_file_format = ctx.config.response_file_format();
       saved_orig_args = std::move(ctx.orig_args);
       auto execv_argv = saved_orig_args.to_argv();
       LOG("Executing {}", util::format_argv_for_logging(execv_argv.data()));
@@ -2960,7 +3476,8 @@ cache_compilation(int argc, const char* const* argv)
       util::set_umask(*original_umask);
     }
     auto execv_argv = saved_orig_args.to_argv();
-    execute_noreturn(execv_argv.data(), saved_temp_dir);
+    execute_noreturn(
+      execv_argv.data(), saved_temp_dir, saved_response_file_format);
     throw core::Fatal(
       FMT("execute_noreturn of {} failed: {}", execv_argv[0], strerror(errno)));
   }
@@ -2969,7 +3486,7 @@ cache_compilation(int argc, const char* const* argv)
   return EXIT_SUCCESS;
 }
 
-static tl::expected<core::StatisticsCounters, Failure>
+static tl::expected<CompilationSuccess, Failure>
 do_cache_compilation(Context& ctx)
 {
   if (ctx.config.disable()) {
@@ -2999,7 +3516,7 @@ do_cache_compilation(Context& ctx)
   for (const auto& name : {"DEPENDENCIES_OUTPUT", "SUNPRO_DEPENDENCIES"}) {
     if (getenv(name)) {
       LOG("Unsupported environment variable: {}", name);
-      return Statistic::unsupported_environment_variable;
+      return tl::unexpected(Statistic::unsupported_environment_variable);
     }
   }
 
@@ -3007,7 +3524,7 @@ do_cache_compilation(Context& ctx)
     for (const auto& name : {"CL", "_CL_"}) {
       if (getenv(name)) {
         LOG("Unsupported environment variable: {}", name);
-        return Statistic::unsupported_environment_variable;
+        return tl::unexpected(Statistic::unsupported_environment_variable);
       }
     }
   }
@@ -3017,6 +3534,16 @@ do_cache_compilation(Context& ctx)
            || ctx.args_info.generating_includes)) {
     LOG("Disabling depend mode");
     ctx.config.set_depend_mode(false);
+  }
+
+  if (ctx.config.depend_mode() && ctx.config.is_compiler_group_gcc()
+      && ctx.args_info.using_precompiled_header
+      && ctx.args_info.included_pch_file.empty()
+      && !ctx.args_info.output_is_precompiled_header) {
+    // GCC may omit the PCH and its headers from the dependency file. Without
+    // the PCH path, depend mode cannot track all compilation inputs.
+    LOG("Cannot use depend mode without the precompiled header path");
+    return tl::unexpected(Statistic::could_not_use_precompiled_header);
   }
 
   if (!ctx.config.remote_storage().empty()) {
@@ -3119,7 +3646,7 @@ do_cache_compilation(Context& ctx)
       TRY_ASSIGN(bool hit,
                  from_cache(ctx, FromCacheCallMode::direct, *result_key));
       if (hit) {
-        return Statistic::direct_cache_hit;
+        return CompilationSuccess{Statistic::direct_cache_hit};
       }
 
       // Wasn't able to return from cache at this point. However, the result
@@ -3190,7 +3717,7 @@ do_cache_compilation(Context& ctx)
       if (ctx.config.direct_mode() && manifest_key && put_result_in_manifest) {
         update_manifest(ctx, *manifest_key, *result_key);
       }
-      return Statistic::preprocessed_cache_hit;
+      return CompilationSuccess{Statistic::preprocessed_cache_hit};
     }
 
     if (!ctx.config.recache()) {
@@ -3212,16 +3739,17 @@ do_cache_compilation(Context& ctx)
   TRY_ASSIGN(
     result_key,
     to_cache(ctx, processed_args.compiler_args, result_key, depend_mode_hash));
-  if (ctx.config.direct_mode()) {
+  if (ctx.config.direct_mode() && result_key) {
     ASSERT(manifest_key);
     update_manifest(ctx, *manifest_key, *result_key);
   }
 
-  return ctx.config.recache() ? Statistic::recache : Statistic::cache_miss;
+  return CompilationSuccess{ctx.config.recache() ? Statistic::recache
+                                                 : Statistic::cache_miss};
 }
 
 bool
-is_ccache_executable(const fs::path& path)
+looks_like_ccache_executable(const fs::path& path)
 {
   return util::path_component_starts_with_case_aware(path.filename(), "ccache");
 }
@@ -3246,7 +3774,7 @@ int
 ccache_main(int argc, const char* const* argv)
 {
   try {
-    if (is_ccache_executable(argv[0])) {
+    if (looks_like_ccache_executable(argv[0])) {
       if (argc < 2) {
         PRINT(
           stderr,
@@ -3263,7 +3791,11 @@ ccache_main(int argc, const char* const* argv)
 
     return cache_compilation(argc, argv);
   } catch (const core::ErrorBase& e) {
-    PRINT(stderr, "ccache: error: {}\n", e.what());
+    try {
+      PRINT(stderr, "ccache: error: {}\n", e.what());
+    } catch (const std::exception&) {
+      // Error reporting must not throw if stderr is no longer writable.
+    }
     return EXIT_FAILURE;
   }
 }
